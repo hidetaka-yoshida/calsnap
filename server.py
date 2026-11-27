@@ -3,10 +3,11 @@ import calendar
 import datetime
 import hashlib
 import hmac
-import http.cookies
 import json
 import mimetypes
 import os
+import secrets
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -17,18 +18,59 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
 from estimator import (
+    DEFAULT_VERTEX_MODEL,
     estimate_from_image_heuristic,
     estimate_from_text,
-    estimate_with_gemini,
+    estimate_with_vertex_ai,
+    is_vertex_ai_configured,
 )
-from storage import StorageBackend, create_storage
+from storage import (
+    JST,
+    PFC_PRESETS,
+    StorageBackend,
+    create_storage,
+    normalize_pfc_guidelines,
+    now_jst_naive,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 PUBLIC_DIR = BASE_DIR / "public"
+MAX_JSON_BODY_BYTES = 5 * 1024 * 1024
+MEAL_TYPE_ORDER = ("朝食", "昼食", "夕食", "間食")
 
 
-def judge_day(calories: int, bmr: int, target_calories: int) -> Dict[str, Any]:
-    """Judge daily calorie intake against BMR (基礎代謝量) and target calories."""
+def today_jst() -> datetime.date:
+    return datetime.datetime.now(JST).date()
+
+
+def resolve_session_secret(env_secret: str, auth_enabled: bool, is_production: bool) -> str:
+    cleaned = env_secret.strip()
+    if cleaned:
+        if is_production and auth_enabled and len(cleaned) < 16:
+            raise RuntimeError(
+                "SESSION_SECRET must be at least 16 characters when authentication is enabled in production."
+            )
+        return cleaned
+    if is_production and auth_enabled:
+        raise RuntimeError(
+            "SESSION_SECRET environment variable is required when authentication is enabled in production."
+        )
+    if auth_enabled:
+        print(
+            "[CalSnap] SESSION_SECRET not set; generated ephemeral secret for local session.",
+            file=sys.stderr,
+        )
+    return secrets.token_hex(32)
+
+
+def judge_day(
+    calories: int,
+    bmr: int,
+    target_calories: int,
+    meal_groups: Optional[List[Dict[str, Any]]] = None,
+    is_day_view: bool = False,
+) -> Dict[str, Any]:
+    """Judge daily calorie intake against BMR, target calories, and meal-type progress."""
     effective_target = max(target_calories, bmr)
     if calories <= 0:
         return {
@@ -37,19 +79,106 @@ def judge_day(calories: int, bmr: int, target_calories: int) -> Dict[str, Any]:
             "color": "gray",
             "detail": "食事がまだ記録されていません。",
         }
+
+    # Day-view progress-aware guidance while dinner has not been recorded yet
+    if is_day_view and meal_groups:
+        counts = {g["meal_type"]: int(g.get("count", 0)) for g in meal_groups}
+        breakfast_n = counts.get("朝食", 0)
+        lunch_n = counts.get("昼食", 0)
+        dinner_n = counts.get("夕食", 0)
+        snack_n = counts.get("間食", 0)
+
+        if dinner_n == 0:
+            pct = round((calories * 100.0) / effective_target)
+            remaining = effective_target - calories
+            recorded_names = [
+                mt for mt, n in (("朝食", breakfast_n), ("昼食", lunch_n), ("間食", snack_n)) if n > 0
+            ]
+            recorded_str = "・".join(recorded_names) if recorded_names else "これまで"
+
+            if calories > int(effective_target * 1.15):
+                return {
+                    "status": "over",
+                    "label": "超過（夕食前）",
+                    "color": "red",
+                    "detail": f"夕食前ですが、{recorded_str}の時点で目標（{effective_target} kcal）を {calories - effective_target} kcal 大幅に超過しています。",
+                }
+            if calories > effective_target:
+                return {
+                    "status": "slightly_over",
+                    "label": "目標超過（夕食前）",
+                    "color": "orange",
+                    "detail": f"夕食前ですが、{recorded_str}の時点で目標（{effective_target} kcal）を {calories - effective_target} kcal 超過しています。夕食は極力軽めにしましょう。",
+                }
+
+            # Breakfast only (before lunch & dinner)
+            if breakfast_n > 0 and lunch_n == 0:
+                if pct >= 45:
+                    return {
+                        "status": "pace_high",
+                        "label": "ペース注意（朝）",
+                        "color": "amber",
+                        "detail": f"朝食の時点で目標の {pct}%（残り {remaining} kcal）です。昼食・夕食は少し控えめに配分しましょう。",
+                    }
+                return {
+                    "status": "in_progress",
+                    "label": "記録中（朝）",
+                    "color": "blue",
+                    "detail": f"朝食を記録しました（目標の {pct}%・残り {remaining} kcal）。昼食・夕食でバランスよく配分しましょう。",
+                }
+
+            # Lunch recorded (or breakfast + lunch, or snack), dinner still remaining
+            if pct >= 85 or remaining < 300:
+                return {
+                    "status": "pace_high",
+                    "label": "ペース注意（残り少）",
+                    "color": "orange",
+                    "detail": f"{recorded_str}の時点で目標の {pct}% に達しています（残り {remaining} kcal）。夕食は低脂質・軽めにして調整しましょう。",
+                }
+            if pct >= 70 or remaining < 450:
+                return {
+                    "status": "pace_high",
+                    "label": "ペースやや高め",
+                    "color": "amber",
+                    "detail": f"{recorded_str}の時点で目標の {pct}% です（残り {remaining} kcal）。夕食のカロリーを少し抑えると適正範囲に収まります。",
+                }
+            if calories < bmr:
+                min_dinner = bmr - calories
+                return {
+                    "status": "in_progress",
+                    "label": "順調（夕食前）",
+                    "color": "blue",
+                    "detail": f"{recorded_str}までで目標の {pct}% です。夕食を {min_dinner}〜{remaining} kcal 程度にすると適正範囲に収まります。",
+                }
+            return {
+                "status": "in_progress",
+                "label": "順調（夕食前）",
+                "color": "blue",
+                "detail": f"{recorded_str}までで目標の {pct}% です（基礎代謝は達成済み・目標まであと {remaining} kcal）。夕食を {remaining} kcal 以内に抑えると良好です。",
+            }
+
+        # Dinner is recorded, but neither breakfast nor lunch is recorded yet
+        missing_note = (
+            "（※朝食・昼食が未記録です）"
+            if breakfast_n == 0 and lunch_n == 0
+            else ""
+        )
+    else:
+        missing_note = ""
+
     if calories < int(bmr * 0.85):
         return {
             "status": "too_low",
             "label": "基礎代謝を大幅下回り",
             "color": "blue",
-            "detail": f"基礎代謝量（{bmr} kcal）を大きく下回っています。栄養不足に注意してください。",
+            "detail": f"基礎代謝量（{bmr} kcal）を大きく下回っています。栄養不足に注意してください。{missing_note}",
         }
     if calories < bmr:
         return {
             "status": "below_bmr",
             "label": "基礎代謝未満",
             "color": "amber",
-            "detail": f"基礎代謝量（{bmr} kcal）をやや下回っています。あと {bmr - calories} kcal 以上の摂取が望ましいです。",
+            "detail": f"基礎代謝量（{bmr} kcal）をやや下回っています。あと {bmr - calories} kcal 以上の摂取が望ましいです。{missing_note}",
         }
     if calories <= effective_target:
         return {
@@ -73,6 +202,160 @@ def judge_day(calories: int, bmr: int, target_calories: int) -> Dict[str, Any]:
     }
 
 
+def _classify_nutrient_ratio(pct: float, lo: float, hi: float, major_low: float, major_high: float) -> str:
+    if pct < lo - major_low:
+        return "too_low"
+    if pct < lo:
+        return "slightly_low"
+    if pct > hi + major_high:
+        return "too_high"
+    if pct > hi:
+        return "slightly_high"
+    return "good"
+
+
+def judge_pfc(
+    protein_g: float,
+    fat_g: float,
+    carbs_g: float,
+    guidelines: Dict[str, Any],
+    period: str = "day",
+    total_calories: int = 0,
+    bmr: int = 1500,
+    meal_count: int = 0,
+    active_meal_types: int = 0,
+) -> Dict[str, Any]:
+    """Evaluate PFC energy ratio against configured guidelines and generate actionable comments."""
+    g = normalize_pfc_guidelines(guidelines)
+    p_cal = max(0.0, protein_g) * 4.0
+    f_cal = max(0.0, fat_g) * 9.0
+    c_cal = max(0.0, carbs_g) * 4.0
+    total_pfc_cal = p_cal + f_cal + c_cal
+
+    if meal_count <= 0 or total_pfc_cal <= 0:
+        return {
+            "status": "no_data",
+            "label": "記録なし",
+            "color": "gray",
+            "ratios": {"p": 0.0, "f": 0.0, "c": 0.0},
+            "nutrient_status": {"p": "none", "f": "none", "c": "none"},
+            "comment": "食事を記録すると、ガイドラインに対するPFCバランス診断が表示されます。",
+        }
+
+    p_pct = round(p_cal * 100.0 / total_pfc_cal, 1)
+    f_pct = round(f_cal * 100.0 / total_pfc_cal, 1)
+    c_pct = round(c_cal * 100.0 / total_pfc_cal, 1)
+
+    p_st = _classify_nutrient_ratio(p_pct, g["p_min"], g["p_max"], major_low=5.0, major_high=7.0)
+    f_st = _classify_nutrient_ratio(f_pct, g["f_min"], g["f_max"], major_low=6.0, major_high=7.0)
+    c_st = _classify_nutrient_ratio(c_pct, g["c_min"], g["c_max"], major_low=7.0, major_high=7.0)
+
+    statuses = {"p": p_st, "f": f_st, "c": c_st}
+    ratios = {"p": p_pct, "f": f_pct, "c": c_pct}
+
+    # Partial-day check: 1 meal group & < 65% BMR, or total calories < 45% BMR on single-day view
+    is_partial_day = period == "day" and (
+        total_calories < int(bmr * 0.45)
+        or (active_meal_types <= 1 and total_calories < int(bmr * 0.65))
+    )
+
+    if all(s == "good" for s in statuses.values()):
+        return {
+            "status": "good",
+            "label": "適正バランス",
+            "color": "green",
+            "ratios": ratios,
+            "nutrient_status": statuses,
+            "comment": (
+                "現時点でガイドライン範囲内の良いPFCバランスです。残りの食事もこの調子で続けましょう。"
+                if is_partial_day
+                else "P・F・Cすべてガイドラインの適正範囲内です！理想的な栄養バランスを維持できています。"
+            ),
+        }
+
+    if is_partial_day:
+        tips: List[str] = []
+        if p_pct < g["p_min"]:
+            tips.append("魚・鶏肉・卵・納豆や豆腐などのタンパク質をプラス")
+        if f_pct > g["f_max"]:
+            tips.append("次の食事は焼き物・蒸し物・和食中心で脂質を控えめに調整")
+        elif c_pct > g["c_max"] and p_pct >= g["p_min"]:
+            tips.append("次の食事では主菜と野菜を中心に調整")
+        if c_pct < g["c_min"] and not tips:
+            tips.append("ご飯やパンなど適量の主食でエネルギーを補給")
+        if not tips:
+            tips.append("残りの食事で主食・主菜・副菜を揃えて調整")
+        return {
+            "status": "in_progress",
+            "label": "途中経過",
+            "color": "blue",
+            "ratios": ratios,
+            "nutrient_status": statuses,
+            "comment": f"ここまでの記録をもとにした途中経過です。{'、'.join(tips[:2])}すると1日のPFCバランスが整います。",
+        }
+
+    # Full-day / Week / Month evaluation: check for major deviations first
+    major_msgs: List[str] = []
+    if f_st == "too_high":
+        diff = round(f_pct - g["f_max"], 1)
+        major_msgs.append(
+            f"脂質が上限を大きく超過しています（+{diff}%）。揚げ物・脂身の多い肉・洋菓子やドレッシングの重なりに注意しましょう。"
+        )
+    if p_st == "too_low":
+        diff = round(g["p_min"] - p_pct, 1)
+        major_msgs.append(
+            f"タンパク質が大きく不足しています（-{diff}%）。麺・パン単品を避け、卵・納豆・鶏肉・魚などを1品追加しましょう。"
+        )
+    if c_st == "too_high":
+        diff = round(c_pct - g["c_max"], 1)
+        major_msgs.append(
+            f"炭水化物比率が大きく超過しています（+{diff}%）。主食の大盛りや甘い飲料を控え、主菜・野菜を増やしましょう。"
+        )
+    if c_st == "too_low":
+        diff = round(g["c_min"] - c_pct, 1)
+        major_msgs.append(
+            f"炭水化物が大きく下回っています（-{diff}%）。極端な糖質不足は代謝低下や脂質過多を招きやすいため適量の主食を摂りましょう。"
+        )
+    if p_st == "too_high":
+        diff = round(p_pct - g["p_max"], 1)
+        major_msgs.append(
+            f"タンパク質比率が上限を大きく超えています（+{diff}%）。野菜や適量の主食も組み合わせて全体のバランスを整えましょう。"
+        )
+    if f_st == "too_low":
+        diff = round(g["f_min"] - f_pct, 1)
+        major_msgs.append(
+            f"脂質が大きく下回っています（-{diff}%）。青魚・ナッツ・オリーブ油など良質な脂質も適度に摂りましょう。"
+        )
+
+    if major_msgs:
+        return {
+            "status": "major_deviation",
+            "label": "大幅な偏りあり",
+            "color": "red",
+            "ratios": ratios,
+            "nutrient_status": statuses,
+            "comment": " ".join(major_msgs[:2]),
+        }
+
+    # Mild deviations only
+    mild_parts: List[str] = []
+    label_map = {"p": "タンパク質", "f": "脂質", "c": "炭水化物"}
+    for key in ("p", "f", "c"):
+        if statuses[key] == "slightly_high":
+            mild_parts.append(f"{label_map[key]}がやや高め（{ratios[key]}%）")
+        elif statuses[key] == "slightly_low":
+            mild_parts.append(f"{label_map[key]}がやや少なめ（{ratios[key]}%）")
+
+    return {
+        "status": "slight_deviation",
+        "label": "やや偏り",
+        "color": "amber",
+        "ratios": ratios,
+        "nutrient_status": statuses,
+        "comment": f"大きな逸脱はありませんが、{'・'.join(mild_parts)}です。次の食事で少し意識すると適正範囲に収まります。",
+    }
+
+
 def compute_summary(
     storage: StorageBackend,
     period: str,
@@ -82,7 +365,7 @@ def compute_summary(
     try:
         ref_date = datetime.date.fromisoformat(date_str)
     except ValueError:
-        ref_date = datetime.date.today()
+        ref_date = today_jst()
 
     settings = storage.get_settings(user_id=user_id)
     bmr = settings["bmr"]
@@ -125,6 +408,19 @@ def compute_summary(
     total_f = 0.0
     total_c = 0.0
 
+    meal_group_map: Dict[str, Dict[str, Any]] = {
+        mt: {
+            "meal_type": mt,
+            "calories": 0,
+            "protein": 0.0,
+            "fat": 0.0,
+            "carbs": 0.0,
+            "count": 0,
+            "items": [],
+        }
+        for mt in MEAL_TYPE_ORDER
+    }
+
     for m in meals:
         d_key = str(m["eaten_at"])[:10]
         cal = int(m["calories"])
@@ -142,6 +438,19 @@ def compute_summary(
             daily_map[d_key]["carbs"] = round(daily_map[d_key]["carbs"] + c, 1)
             daily_map[d_key]["count"] += 1
 
+        mt_raw = str(m.get("meal_type", "間食"))
+        mt_key = mt_raw if mt_raw in meal_group_map else "間食"
+        grp = meal_group_map[mt_key]
+        grp["calories"] += cal
+        grp["protein"] = round(grp["protein"] + p, 1)
+        grp["fat"] = round(grp["fat"] + f, 1)
+        grp["carbs"] = round(grp["carbs"] + c, 1)
+        grp["count"] += 1
+        grp["items"].append(str(m.get("name", "食事")))
+
+    meal_groups = [meal_group_map[mt] for mt in MEAL_TYPE_ORDER]
+    active_meal_types = sum(1 for g in meal_groups if g["count"] > 0)
+
     days_list: List[Dict[str, Any]] = []
     recorded_days = 0
     good_days = 0
@@ -157,9 +466,21 @@ def compute_summary(
 
     avg_calories = round(total_cal / recorded_days) if recorded_days > 0 else 0
     day_judgment = (
-        judge_day(total_cal, bmr, target)
+        judge_day(total_cal, bmr, target, meal_groups=meal_groups, is_day_view=True)
         if period == "day"
         else judge_day(avg_calories, bmr, target)
+    )
+    pfc_guidelines = normalize_pfc_guidelines(settings)
+    pfc_judgment = judge_pfc(
+        protein_g=total_p,
+        fat_g=total_f,
+        carbs_g=total_c,
+        guidelines=pfc_guidelines,
+        period=period,
+        total_calories=total_cal,
+        bmr=bmr,
+        meal_count=len(meals),
+        active_meal_types=active_meal_types,
     )
 
     return {
@@ -178,6 +499,9 @@ def compute_summary(
         "fat": round(total_f, 1),
         "carbs": round(total_c, 1),
         "judgment": day_judgment,
+        "pfc_guidelines": pfc_guidelines,
+        "pfc_judgment": pfc_judgment,
+        "meal_groups": meal_groups,
         "days": days_list,
         "meals": meals,
     }
@@ -191,7 +515,7 @@ def _sign_session(payload: Dict[str, Any], secret: str) -> str:
 
 
 def _verify_session(token: str, secret: str) -> Optional[Dict[str, Any]]:
-    if not token or "." not in token:
+    if not token or not secret or "." not in token:
         return None
     b64, sig = token.rsplit(".", 1)
     expected = hmac.new(secret.encode("utf-8"), b64.encode("ascii"), hashlib.sha256).hexdigest()
@@ -214,10 +538,12 @@ def verify_google_id_token(id_token: str, expected_client_id: str) -> Optional[D
     try:
         with urllib.request.urlopen(url, timeout=10) as resp:
             info = json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, urllib.error.HTTPError, json.JSONDecodeError):
+    except (urllib.error.URLError, urllib.error.HTTPError, json.JSONDecodeError) as err:
+        print(f"[Auth] Google tokeninfo verification error: {type(err).__name__}", file=sys.stderr)
         return None
 
     if info.get("aud") != expected_client_id:
+        print("[Auth] Google token aud mismatch.", file=sys.stderr)
         return None
     if info.get("iss") not in ("accounts.google.com", "https://accounts.google.com"):
         return None
@@ -234,7 +560,7 @@ def verify_google_id_token(id_token: str, expected_client_id: str) -> Optional[D
     }
 
 
-class DietHandler(BaseHTTPRequestHandler):
+class CalSnapHandler(BaseHTTPRequestHandler):
     storage: StorageBackend
     passcode: str = ""
     google_client_id: str = ""
@@ -242,7 +568,25 @@ class DietHandler(BaseHTTPRequestHandler):
     session_secret: str = ""
 
     def log_message(self, format: str, *args: Any) -> None:
-        pass
+        # Log server/API errors (>=500) to stderr while keeping normal traffic quiet
+        if len(args) >= 2 and str(args[1]).startswith("5"):
+            sys.stderr.write(f"[HTTP] {self.command} {self.path} -> {args[1]}\n")
+
+    def _is_https(self) -> bool:
+        proto = self.headers.get("X-Forwarded-Proto", "").strip().lower()
+        return proto == "https" or bool(os.environ.get("K_SERVICE"))
+
+    def _build_session_cookie(self, token: str, max_age: int) -> str:
+        parts = [
+            f"cal_snap_session={token}",
+            "Path=/",
+            "HttpOnly",
+            "SameSite=Lax",
+            f"Max-Age={max_age}",
+        ]
+        if self._is_https():
+            parts.append("Secure")
+        return "; ".join(parts)
 
     def _auth_mode(self) -> str:
         if self.google_client_id:
@@ -282,6 +626,13 @@ class DietHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Authentication required"})
         return None
 
+    def _enrich_settings(self, raw_settings: Dict[str, Any]) -> Dict[str, Any]:
+        enriched = dict(raw_settings)
+        enriched["vertex_ai_available"] = is_vertex_ai_configured()
+        enriched["ai_model"] = os.environ.get("VERTEX_AI_MODEL", DEFAULT_VERTEX_MODEL).strip() or DEFAULT_VERTEX_MODEL
+        enriched["pfc_presets"] = PFC_PRESETS
+        return enriched
+
     def _send_json(self, status: int, data: Any, extra_headers: Optional[Dict[str, str]] = None) -> None:
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
@@ -294,14 +645,24 @@ class DietHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _read_json_body(self) -> Dict[str, Any]:
-        length = int(self.headers.get("Content-Length", "0"))
+    def _read_json_body(self) -> Optional[Dict[str, Any]]:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
         if length <= 0:
             return {}
+        if length > MAX_JSON_BODY_BYTES:
+            self._send_json(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                {"error": "リクエストサイズが大きすぎます（上限5MB）"},
+            )
+            return None
         raw = self.rfile.read(length)
         try:
-            return json.loads(raw.decode("utf-8"))
-        except json.JSONDecodeError:
+            parsed = json.loads(raw.decode("utf-8"))
+            return parsed if isinstance(parsed, dict) else {}
+        except (UnicodeDecodeError, json.JSONDecodeError):
             return {}
 
     def _serve_file(self, file_path: Path) -> None:
@@ -315,7 +676,9 @@ class DietHandler(BaseHTTPRequestHandler):
         self.send_response(HTTPStatus.OK)
         self.send_header(
             "Content-Type",
-            f"{ctype}; charset=utf-8" if ctype.startswith("text/") or ctype in ("application/javascript", "application/json") else ctype,
+            f"{ctype}; charset=utf-8"
+            if ctype.startswith("text/") or ctype in ("application/javascript", "application/json", "image/svg+xml")
+            else ctype,
         )
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -350,7 +713,8 @@ class DietHandler(BaseHTTPRequestHandler):
             user = self._require_user()
             if not user:
                 return
-            self._send_json(HTTPStatus.OK, self.storage.get_settings(user_id=user["uid"]))
+            raw_settings = self.storage.get_settings(user_id=user["uid"])
+            self._send_json(HTTPStatus.OK, self._enrich_settings(raw_settings))
             return
 
         if path == "/api/summary":
@@ -358,7 +722,7 @@ class DietHandler(BaseHTTPRequestHandler):
             if not user:
                 return
             period = qs.get("period", ["day"])[0]
-            date_str = qs.get("date", [datetime.date.today().isoformat()])[0]
+            date_str = qs.get("date", [today_jst().isoformat()])[0]
             summary = compute_summary(self.storage, period, date_str, user_id=user["uid"])
             self._send_json(HTTPStatus.OK, summary)
             return
@@ -408,6 +772,8 @@ class DietHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         body = self._read_json_body()
+        if body is None:
+            return
 
         if path == "/api/auth/google":
             if not self.google_client_id:
@@ -419,6 +785,7 @@ class DietHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Googleアカウントの認証に失敗しました"})
                 return
             if self.allowed_emails and user_info["email"] not in self.allowed_emails:
+                print(f"[Auth] Rejected non-whitelisted email: {user_info['email']}", file=sys.stderr)
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "このアカウントは利用許可リストに含まれていません"})
                 return
             session_payload = {
@@ -428,7 +795,7 @@ class DietHandler(BaseHTTPRequestHandler):
                 "exp": int(time.time()) + 2592000,
             }
             token = _sign_session(session_payload, self.session_secret)
-            cookie_val = f"cal_snap_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"
+            cookie_val = self._build_session_cookie(token, max_age=2592000)
             self._send_json(HTTPStatus.OK, {"authenticated": True, "user": user_info}, {"Set-Cookie": cookie_val})
             return
 
@@ -445,17 +812,18 @@ class DietHandler(BaseHTTPRequestHandler):
                     "exp": int(time.time()) + 2592000,
                 }
                 token = _sign_session(session_payload, self.session_secret)
-                cookie_val = f"cal_snap_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"
+                cookie_val = self._build_session_cookie(token, max_age=2592000)
                 self._send_json(HTTPStatus.OK, {"authenticated": True}, {"Set-Cookie": cookie_val})
             else:
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "パスコードが違います"})
             return
 
         if path == "/api/auth/logout":
+            cookie_val = self._build_session_cookie("", max_age=0)
             self._send_json(
                 HTTPStatus.OK,
                 {"authenticated": False},
-                {"Set-Cookie": "cal_snap_session=; Path=/; HttpOnly; Max-Age=0"},
+                {"Set-Cookie": cookie_val},
             )
             return
 
@@ -470,12 +838,14 @@ class DietHandler(BaseHTTPRequestHandler):
             filename = str(body.get("filename", ""))
             color_profile = body.get("color_profile")
             force_local = bool(body.get("force_local", False))
+            force_ai = bool(body.get("force_ai", False))
 
-            api_key, use_ai = self.storage.get_raw_ai_config(user_id=user["uid"])
+            settings = self.storage.get_settings(user_id=user["uid"])
+            use_ai = bool(settings.get("use_ai", False))
 
-            if use_ai and api_key and not force_local:
-                ai_res = estimate_with_gemini(
-                    api_key=api_key,
+            ai_attempted_and_failed = False
+            if (force_ai or use_ai) and not force_local:
+                ai_res = estimate_with_vertex_ai(
                     query=query,
                     image_data_url=image_data_url,
                     portion=portion,
@@ -483,6 +853,18 @@ class DietHandler(BaseHTTPRequestHandler):
                 if ai_res is not None:
                     self._send_json(HTTPStatus.OK, ai_res)
                     return
+                if force_ai:
+                    self._send_json(
+                        HTTPStatus.SERVICE_UNAVAILABLE,
+                        {
+                            "error": (
+                                "Vertex AIでの高精度推定を実行できませんでした。"
+                                "GCP認証・Vertex AI API有効化・権限（roles/aiplatform.user）を確認してください。"
+                            )
+                        },
+                    )
+                    return
+                ai_attempted_and_failed = True
 
             if image_data_url or color_profile:
                 res = estimate_from_image_heuristic(
@@ -494,13 +876,16 @@ class DietHandler(BaseHTTPRequestHandler):
             else:
                 res = estimate_from_text(query, portion=portion)
 
+            if ai_attempted_and_failed:
+                res["note"] = f"{res.get('note', '')}（※Vertex AI未接続のためローカル概算へ切り替えました）"
+
             self._send_json(HTTPStatus.OK, res)
             return
 
         if path == "/api/meals":
             eaten_at = str(body.get("eaten_at", "")).strip()
             if not eaten_at:
-                eaten_at = datetime.datetime.now().isoformat(timespec="minutes")
+                eaten_at = now_jst_naive().isoformat(timespec="minutes")
             meal_data = {
                 "name": str(body.get("name", "")).strip() or "食事",
                 "eaten_at": eaten_at,
@@ -526,20 +911,23 @@ class DietHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         body = self._read_json_body()
+        if body is None:
+            return
 
         if path == "/api/settings":
             bmr = max(500, min(5000, int(round(float(body.get("bmr", 1500))))))
             target_calories = max(500, min(6000, int(round(float(body.get("target_calories", 1800))))))
             use_ai = bool(body.get("use_ai", False))
-            new_key = str(body["gemini_api_key"]).strip() if body.get("gemini_api_key") is not None else None
+            pfc_keys = ("pfc_preset", "p_min", "p_max", "f_min", "f_max", "c_min", "c_max")
+            pfc_payload = {k: body[k] for k in pfc_keys if k in body} or None
             res = self.storage.update_settings(
                 bmr=bmr,
                 target_calories=target_calories,
                 use_ai=use_ai,
-                gemini_api_key=new_key,
+                pfc_guidelines=pfc_payload,
                 user_id=user["uid"],
             )
-            self._send_json(HTTPStatus.OK, res)
+            self._send_json(HTTPStatus.OK, self._enrich_settings(res))
             return
 
         if path.startswith("/api/meals/"):
@@ -572,18 +960,29 @@ class DietHandler(BaseHTTPRequestHandler):
         self.send_error(HTTPStatus.NOT_FOUND)
 
 
+# Backward-compatible alias
+DietHandler = CalSnapHandler
+
+
 def run_server(host: str = "0.0.0.0", port: int = 8080) -> None:
     storage_backend = create_storage(BASE_DIR)
     passcode_val = os.environ.get("APP_PASSCODE", "").strip()
     google_cid = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
     raw_allowed = os.environ.get("ALLOWED_EMAILS", "").strip()
     allowed_set = {e.strip().lower() for e in raw_allowed.split(",") if e.strip()}
-    secret_val = (
-        os.environ.get("SESSION_SECRET", "").strip()
-        or f"cal_snap-{google_cid}-{passcode_val}-secret"
+
+    is_prod = (
+        os.environ.get("STORAGE_BACKEND", "sqlite").strip().lower() == "gcp"
+        or bool(os.environ.get("K_SERVICE"))
+    )
+    auth_enabled = bool(google_cid or passcode_val)
+    secret_val = resolve_session_secret(
+        env_secret=os.environ.get("SESSION_SECRET", ""),
+        auth_enabled=auth_enabled,
+        is_production=is_prod,
     )
 
-    class ConfiguredHandler(DietHandler):
+    class ConfiguredHandler(CalSnapHandler):
         pass
 
     ConfiguredHandler.storage = storage_backend

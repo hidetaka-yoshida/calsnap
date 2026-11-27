@@ -7,11 +7,124 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
+JST = datetime.timezone(datetime.timedelta(hours=9), name="JST")
+
+PFC_PRESETS: Dict[str, Dict[str, Any]] = {
+    "standard": {
+        "label": "標準（厚労省基準）",
+        "p_min": 13,
+        "p_max": 20,
+        "f_min": 20,
+        "f_max": 30,
+        "c_min": 50,
+        "c_max": 65,
+    },
+    "diet": {
+        "label": "減量・引き締め",
+        "p_min": 20,
+        "p_max": 30,
+        "f_min": 15,
+        "f_max": 25,
+        "c_min": 45,
+        "c_max": 55,
+    },
+    "muscle": {
+        "label": "筋力維持・増量",
+        "p_min": 25,
+        "p_max": 35,
+        "f_min": 15,
+        "f_max": 25,
+        "c_min": 45,
+        "c_max": 55,
+    },
+    "low_carb": {
+        "label": "ゆる糖質オフ",
+        "p_min": 20,
+        "p_max": 30,
+        "f_min": 30,
+        "f_max": 40,
+        "c_min": 30,
+        "c_max": 45,
+    },
+}
+
+
+def normalize_pfc_guidelines(
+    raw: Optional[Dict[str, Any]] = None,
+    fallback: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    base = dict(PFC_PRESETS["standard"])
+    base["pfc_preset"] = "standard"
+    if fallback:
+        for k in ("pfc_preset", "p_min", "p_max", "f_min", "f_max", "c_min", "c_max"):
+            if k in fallback and fallback[k] is not None:
+                base[k] = fallback[k]
+
+    if not raw:
+        preset_key = str(base.get("pfc_preset", "standard"))
+        if preset_key not in PFC_PRESETS and preset_key != "custom":
+            preset_key = "standard"
+        base["pfc_preset"] = preset_key
+        base["pfc_preset_label"] = PFC_PRESETS[preset_key]["label"] if preset_key in PFC_PRESETS else "カスタム"
+        return base
+
+    preset_req = str(raw.get("pfc_preset", base.get("pfc_preset", "standard"))).strip()
+    if preset_req not in PFC_PRESETS and preset_req != "custom":
+        preset_req = "standard"
+
+    # Start from requested preset defaults if a named preset is passed without explicit bounds
+    template = PFC_PRESETS.get(preset_req, base)
+
+    def _clamp(val: Any, default_val: int) -> int:
+        try:
+            return max(5, min(85, int(round(float(val)))))
+        except (TypeError, ValueError):
+            return default_val
+
+    p_min = _clamp(raw.get("p_min", template["p_min"]), template["p_min"])
+    p_max = max(p_min, _clamp(raw.get("p_max", template["p_max"]), template["p_max"]))
+    f_min = _clamp(raw.get("f_min", template["f_min"]), template["f_min"])
+    f_max = max(f_min, _clamp(raw.get("f_max", template["f_max"]), template["f_max"]))
+    c_min = _clamp(raw.get("c_min", template["c_min"]), template["c_min"])
+    c_max = max(c_min, _clamp(raw.get("c_max", template["c_max"]), template["c_max"]))
+
+    # Detect whether values match a known preset
+    matched_preset = "custom"
+    if preset_req in PFC_PRESETS:
+        pr = PFC_PRESETS[preset_req]
+        if (
+            (p_min, p_max, f_min, f_max, c_min, c_max)
+            == (pr["p_min"], pr["p_max"], pr["f_min"], pr["f_max"], pr["c_min"], pr["c_max"])
+        ):
+            matched_preset = preset_req
+    if matched_preset == "custom":
+        for k, pr in PFC_PRESETS.items():
+            if (
+                (p_min, p_max, f_min, f_max, c_min, c_max)
+                == (pr["p_min"], pr["p_max"], pr["f_min"], pr["f_max"], pr["c_min"], pr["c_max"])
+            ):
+                matched_preset = k
+                break
+
+    return {
+        "pfc_preset": matched_preset,
+        "pfc_preset_label": PFC_PRESETS[matched_preset]["label"] if matched_preset in PFC_PRESETS else "カスタム",
+        "p_min": p_min,
+        "p_max": p_max,
+        "f_min": f_min,
+        "f_max": f_max,
+        "c_min": c_min,
+        "c_max": c_max,
+    }
+
+
+def now_jst_naive() -> datetime.datetime:
+    """Current local time in Japan Standard Time (naive ISO-compatible)."""
+    return datetime.datetime.now(JST).replace(tzinfo=None)
+
+
 class StorageBackend:
     def get_settings(self, user_id: str = "default") -> Dict[str, Any]:
-        raise NotImplementedError
-
-    def get_raw_ai_config(self, user_id: str = "default") -> Tuple[str, bool]:
         raise NotImplementedError
 
     def update_settings(
@@ -19,7 +132,7 @@ class StorageBackend:
         bmr: int,
         target_calories: int,
         use_ai: bool,
-        gemini_api_key: Optional[str] = None,
+        pfc_guidelines: Optional[Dict[str, Any]] = None,
         user_id: str = "default",
     ) -> Dict[str, Any]:
         raise NotImplementedError
@@ -76,14 +189,6 @@ def _decode_data_url(data_url: str) -> Optional[Tuple[bytes, str, str]]:
     return raw, ext, mime
 
 
-def _mask_key(key: str) -> str:
-    if not key:
-        return ""
-    if len(key) >= 10:
-        return key[:4] + "****" + key[-4:]
-    return "****"
-
-
 class SQLiteStorage(StorageBackend):
     def __init__(self, db_path: Path, upload_dir: Path) -> None:
         self.db_path = db_path
@@ -105,12 +210,31 @@ class SQLiteStorage(StorageBackend):
                     user_id TEXT PRIMARY KEY,
                     bmr INTEGER NOT NULL DEFAULT 1500,
                     target_calories INTEGER NOT NULL DEFAULT 1800,
-                    gemini_api_key TEXT NOT NULL DEFAULT '',
                     use_ai INTEGER NOT NULL DEFAULT 0,
+                    pfc_preset TEXT NOT NULL DEFAULT 'standard',
+                    p_min INTEGER NOT NULL DEFAULT 13,
+                    p_max INTEGER NOT NULL DEFAULT 20,
+                    f_min INTEGER NOT NULL DEFAULT 20,
+                    f_max INTEGER NOT NULL DEFAULT 30,
+                    c_min INTEGER NOT NULL DEFAULT 50,
+                    c_max INTEGER NOT NULL DEFAULT 65,
                     updated_at TEXT NOT NULL
                 )
                 """
             )
+            setting_cols = {r["name"] for r in conn.execute("PRAGMA table_info(user_settings)").fetchall()}
+            pfc_migrations = [
+                ("pfc_preset", "TEXT NOT NULL DEFAULT 'standard'"),
+                ("p_min", "INTEGER NOT NULL DEFAULT 13"),
+                ("p_max", "INTEGER NOT NULL DEFAULT 20"),
+                ("f_min", "INTEGER NOT NULL DEFAULT 20"),
+                ("f_max", "INTEGER NOT NULL DEFAULT 30"),
+                ("c_min", "INTEGER NOT NULL DEFAULT 50"),
+                ("c_max", "INTEGER NOT NULL DEFAULT 65"),
+            ]
+            for col_name, col_def in pfc_migrations:
+                if col_name not in setting_cols:
+                    conn.execute(f"ALTER TABLE user_settings ADD COLUMN {col_name} {col_def}")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS meals (
@@ -130,7 +254,6 @@ class SQLiteStorage(StorageBackend):
                 )
                 """
             )
-            # Migrate older single-user meals table if user_id column is missing
             cols = [r["name"] for r in conn.execute("PRAGMA table_info(meals)").fetchall()]
             if "user_id" not in cols:
                 conn.execute("ALTER TABLE meals ADD COLUMN user_id TEXT NOT NULL DEFAULT 'default'")
@@ -146,11 +269,11 @@ class SQLiteStorage(StorageBackend):
         ).fetchone()
         if row is not None:
             return row
-        now = datetime.datetime.now().isoformat(timespec="seconds")
+        now = now_jst_naive().isoformat(timespec="seconds")
         conn.execute(
             """
-            INSERT INTO user_settings (user_id, bmr, target_calories, gemini_api_key, use_ai, updated_at)
-            VALUES (?, 1500, 1800, '', 0, ?)
+            INSERT INTO user_settings (user_id, bmr, target_calories, use_ai, updated_at)
+            VALUES (?, 1500, 1800, 0, ?)
             """,
             (user_id, now),
         )
@@ -162,50 +285,51 @@ class SQLiteStorage(StorageBackend):
     def get_settings(self, user_id: str = "default") -> Dict[str, Any]:
         with self._conn() as conn:
             row = self._ensure_user_settings(conn, user_id)
-        key = row["gemini_api_key"] or ""
+        row_dict = dict(row)
+        pfc = normalize_pfc_guidelines(row_dict)
         return {
-            "bmr": int(row["bmr"]),
-            "target_calories": int(row["target_calories"]),
-            "has_gemini_key": bool(key),
-            "gemini_api_key_masked": _mask_key(key),
-            "use_ai": bool(row["use_ai"]),
+            "bmr": int(row_dict["bmr"]),
+            "target_calories": int(row_dict["target_calories"]),
+            "use_ai": bool(row_dict["use_ai"]),
+            **pfc,
         }
-
-    def get_raw_ai_config(self, user_id: str = "default") -> Tuple[str, bool]:
-        with self._conn() as conn:
-            row = self._ensure_user_settings(conn, user_id)
-        return str(row["gemini_api_key"] or ""), bool(row["use_ai"])
 
     def update_settings(
         self,
         bmr: int,
         target_calories: int,
         use_ai: bool,
-        gemini_api_key: Optional[str] = None,
+        pfc_guidelines: Optional[Dict[str, Any]] = None,
         user_id: str = "default",
     ) -> Dict[str, Any]:
-        now = datetime.datetime.now().isoformat(timespec="seconds")
+        now = now_jst_naive().isoformat(timespec="seconds")
         use_ai_int = 1 if use_ai else 0
         with self._conn() as conn:
-            self._ensure_user_settings(conn, user_id)
-            if gemini_api_key is not None:
-                conn.execute(
-                    """
-                    UPDATE user_settings
-                    SET bmr = ?, target_calories = ?, gemini_api_key = ?, use_ai = ?, updated_at = ?
-                    WHERE user_id = ?
-                    """,
-                    (bmr, target_calories, gemini_api_key.strip(), use_ai_int, now, user_id),
-                )
-            else:
-                conn.execute(
-                    """
-                    UPDATE user_settings
-                    SET bmr = ?, target_calories = ?, use_ai = ?, updated_at = ?
-                    WHERE user_id = ?
-                    """,
-                    (bmr, target_calories, use_ai_int, now, user_id),
-                )
+            existing = dict(self._ensure_user_settings(conn, user_id))
+            pfc = normalize_pfc_guidelines(pfc_guidelines, fallback=existing)
+            conn.execute(
+                """
+                UPDATE user_settings
+                SET bmr = ?, target_calories = ?, use_ai = ?,
+                    pfc_preset = ?, p_min = ?, p_max = ?, f_min = ?, f_max = ?, c_min = ?, c_max = ?,
+                    updated_at = ?
+                WHERE user_id = ?
+                """,
+                (
+                    bmr,
+                    target_calories,
+                    use_ai_int,
+                    pfc["pfc_preset"],
+                    pfc["p_min"],
+                    pfc["p_max"],
+                    pfc["f_min"],
+                    pfc["f_max"],
+                    pfc["c_min"],
+                    pfc["c_max"],
+                    now,
+                    user_id,
+                ),
+            )
             conn.commit()
         return self.get_settings(user_id)
 
@@ -235,7 +359,7 @@ class SQLiteStorage(StorageBackend):
         user_id: str = "default",
     ) -> Dict[str, Any]:
         meal_id = uuid.uuid4().hex[:12]
-        created_at = datetime.datetime.now().isoformat(timespec="seconds")
+        created_at = now_jst_naive().isoformat(timespec="seconds")
         image_path = ""
         decoded = _decode_data_url(image_data_url)
         if decoded is not None:
@@ -344,6 +468,7 @@ class FirestoreGCSStorage(StorageBackend):
     def __init__(self, project_id: Optional[str], bucket_name: str) -> None:
         from google.cloud import firestore, storage  # type: ignore
 
+        self._firestore_mod = firestore
         self.db = firestore.Client(project=project_id) if project_id else firestore.Client()
         self.gcs_client = storage.Client(project=project_id) if project_id else storage.Client()
         self.bucket = self.gcs_client.bucket(bucket_name) if bucket_name else None
@@ -360,48 +485,57 @@ class FirestoreGCSStorage(StorageBackend):
         snap = ref.get()
         if snap.exists:
             return snap.to_dict() or {}
+        pfc = normalize_pfc_guidelines()
         default_doc = {
             "bmr": 1500,
             "target_calories": 1800,
-            "gemini_api_key": "",
             "use_ai": False,
-            "updated_at": datetime.datetime.now().isoformat(timespec="seconds"),
+            "pfc_preset": pfc["pfc_preset"],
+            "p_min": pfc["p_min"],
+            "p_max": pfc["p_max"],
+            "f_min": pfc["f_min"],
+            "f_max": pfc["f_max"],
+            "c_min": pfc["c_min"],
+            "c_max": pfc["c_max"],
+            "updated_at": now_jst_naive().isoformat(timespec="seconds"),
         }
         ref.set(default_doc)
         return default_doc
 
     def get_settings(self, user_id: str = "default") -> Dict[str, Any]:
         doc = self._ensure_settings_doc(user_id)
-        key = str(doc.get("gemini_api_key", "") or "")
+        pfc = normalize_pfc_guidelines(doc)
         return {
             "bmr": int(doc.get("bmr", 1500)),
             "target_calories": int(doc.get("target_calories", 1800)),
-            "has_gemini_key": bool(key),
-            "gemini_api_key_masked": _mask_key(key),
             "use_ai": bool(doc.get("use_ai", False)),
+            **pfc,
         }
-
-    def get_raw_ai_config(self, user_id: str = "default") -> Tuple[str, bool]:
-        doc = self._ensure_settings_doc(user_id)
-        return str(doc.get("gemini_api_key", "") or ""), bool(doc.get("use_ai", False))
 
     def update_settings(
         self,
         bmr: int,
         target_calories: int,
         use_ai: bool,
-        gemini_api_key: Optional[str] = None,
+        pfc_guidelines: Optional[Dict[str, Any]] = None,
         user_id: str = "default",
     ) -> Dict[str, Any]:
-        self._ensure_settings_doc(user_id)
+        existing = self._ensure_settings_doc(user_id)
+        pfc = normalize_pfc_guidelines(pfc_guidelines, fallback=existing)
         updates: Dict[str, Any] = {
             "bmr": bmr,
             "target_calories": target_calories,
             "use_ai": bool(use_ai),
-            "updated_at": datetime.datetime.now().isoformat(timespec="seconds"),
+            "pfc_preset": pfc["pfc_preset"],
+            "p_min": pfc["p_min"],
+            "p_max": pfc["p_max"],
+            "f_min": pfc["f_min"],
+            "f_max": pfc["f_max"],
+            "c_min": pfc["c_min"],
+            "c_max": pfc["c_max"],
+            "gemini_api_key": self._firestore_mod.DELETE_FIELD,
+            "updated_at": now_jst_naive().isoformat(timespec="seconds"),
         }
-        if gemini_api_key is not None:
-            updates["gemini_api_key"] = gemini_api_key.strip()
         self._user_doc_ref(user_id).update(updates)
         return self.get_settings(user_id)
 
@@ -411,12 +545,14 @@ class FirestoreGCSStorage(StorageBackend):
         end_iso: Optional[str] = None,
         user_id: str = "default",
     ) -> List[Dict[str, Any]]:
+        from google.cloud.firestore_v1.base_query import FieldFilter  # type: ignore
+
         col = self._meals_col(user_id)
         if start_iso and end_iso:
             query = (
                 col
-                .where("eaten_at", ">=", start_iso)
-                .where("eaten_at", "<=", end_iso)
+                .where(filter=FieldFilter("eaten_at", ">=", start_iso))
+                .where(filter=FieldFilter("eaten_at", "<=", end_iso))
                 .order_by("eaten_at")
             )
             return [d.to_dict() for d in query.stream()]
@@ -430,7 +566,7 @@ class FirestoreGCSStorage(StorageBackend):
         user_id: str = "default",
     ) -> Dict[str, Any]:
         meal_id = uuid.uuid4().hex[:12]
-        created_at = datetime.datetime.now().isoformat(timespec="seconds")
+        created_at = now_jst_naive().isoformat(timespec="seconds")
         image_path = ""
 
         decoded = _decode_data_url(image_data_url)

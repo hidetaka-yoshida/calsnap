@@ -1,0 +1,10 @@
+data/
+tests/
+__pycache__/
+*.pyc
+.git/
+.DS_Store
+.env
+.env.*
+*.md
+deploy.sh

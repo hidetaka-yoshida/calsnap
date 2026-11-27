@@ -7,6 +7,8 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="theme-color" content="#10b981" />
   <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/png" sizes="64x64" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
   <title>かるスナップ (CalSnap)｜毎日カロリー管理</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
@@ -14,7 +16,7 @@
   <!-- Auth Lock Overlay (Google Sign-In or Passcode) -->
   <div id="authOverlay" class="auth-overlay hidden">
     <div class="auth-card">
-      <div class="brand-icon">🥗</div>
+      <img src="/icon-192.png" alt="CalSnap" class="brand-logo brand-logo-lg" />
       <h2>かるスナップ <span class="brand-en">CalSnap</span></h2>
       <p id="authDesc" class="muted-text">ログインしてください</p>
       <div id="googleSignInWrap" class="hidden mt-12">
@@ -31,7 +33,7 @@
   <header class="app-header">
     <div class="header-inner">
       <div class="brand">
-        <span class="brand-icon">🥗</span>
+        <img src="/icon-192.png" alt="CalSnap" class="brand-logo" />
         <div>
           <h1>かるスナップ <span class="brand-en">CalSnap</span></h1>
           <p class="subtitle">毎日のカロリー＆基礎代謝コントロール</p>
@@ -39,7 +41,7 @@
       </div>
       <div class="header-actions">
         <span id="userBadge" class="badge badge-user hidden"></span>
-        <span id="modeBadge" class="badge badge-cost">0円ローカル推定</span>
+        <span id="modeBadge" class="badge badge-cost">運用コスト: 0円（ローカル推定）</span>
         <button id="openSettingsBtn" class="btn btn-outline">⚙️ 設定</button>
         <button id="logoutBtn" class="btn btn-outline hidden">ログアウト</button>
       </div>
@@ -78,25 +80,49 @@
       </div>
 
       <div class="card pfc-card">
-        <div class="card-header-row">
-          <span class="card-label">栄養価概算（PFCバランス）</span>
-          <span id="mealCountLabel" class="muted-text">0件の記録</span>
+        <div class="card-header-row pfc-header-row">
+          <div class="pfc-header-left">
+            <span class="card-label">PFC構成比</span>
+            <span id="pfcPresetBadge" class="pfc-preset-tag">標準（厚労省基準）</span>
+            <span id="mealCountLabel" class="muted-text">0件</span>
+          </div>
+          <span id="pfcJudgmentBadge" class="status-pill gray">記録なし</span>
         </div>
         <div class="pfc-bars">
           <div class="pfc-item">
-            <div class="pfc-label"><span>タンパク質 (P)</span><strong id="pVal">0 g</strong></div>
-            <div class="pfc-track"><div id="pBar" class="pfc-fill p-fill"></div></div>
+            <div class="pfc-label">
+              <span>タンパク質 (P) <small id="pGuide" class="pfc-guide-range">目安 13〜20%</small></span>
+              <strong id="pVal">0 g</strong>
+            </div>
+            <div class="pfc-track">
+              <div id="pTargetZone" class="pfc-target-zone" title="タンパク質適正範囲"></div>
+              <div id="pBar" class="pfc-fill p-fill"></div>
+            </div>
           </div>
           <div class="pfc-item">
-            <div class="pfc-label"><span>脂質 (F)</span><strong id="fVal">0 g</strong></div>
-            <div class="pfc-track"><div id="fBar" class="pfc-fill f-fill"></div></div>
+            <div class="pfc-label">
+              <span>脂質 (F) <small id="fGuide" class="pfc-guide-range">目安 20〜30%</small></span>
+              <strong id="fVal">0 g</strong>
+            </div>
+            <div class="pfc-track">
+              <div id="fTargetZone" class="pfc-target-zone" title="脂質適正範囲"></div>
+              <div id="fBar" class="pfc-fill f-fill"></div>
+            </div>
           </div>
           <div class="pfc-item">
-            <div class="pfc-label"><span>炭水化物 (C)</span><strong id="cVal">0 g</strong></div>
-            <div class="pfc-track"><div id="cBar" class="pfc-fill c-fill"></div></div>
+            <div class="pfc-label">
+              <span>炭水化物 (C) <small id="cGuide" class="pfc-guide-range">目安 50〜65%</small></span>
+              <strong id="cVal">0 g</strong>
+            </div>
+            <div class="pfc-track">
+              <div id="cTargetZone" class="pfc-target-zone" title="炭水化物適正範囲"></div>
+              <div id="cBar" class="pfc-fill c-fill"></div>
+            </div>
           </div>
         </div>
-        <p class="pfc-note">※ 概算値です。日常の傾向把握に最適化しています。</p>
+        <div id="pfcCommentBox" class="pfc-comment-box gray">
+          食事を記録すると、ガイドラインに対するPFCバランス診断が表示されます。
+        </div>
       </div>
     </section>
 
@@ -136,7 +162,10 @@
 
             <div class="inline-group mt-8">
               <input id="photoHint" type="text" placeholder="補足ヒント（任意: 例「パスタ」「弁当」）" />
-              <button type="button" id="estimatePhotoBtn" class="btn btn-secondary">写真で概算</button>
+              <div class="estimate-btn-group">
+                <button type="button" id="estimatePhotoBtn" class="btn btn-secondary">写真で概算</button>
+                <button type="button" id="estimatePhotoAiBtn" class="btn btn-ai" title="Vertex AI (gemini-3.1-flash-lite) で高精度推定">✨ AI高精度</button>
+              </div>
             </div>
           </div>
 
@@ -145,7 +174,10 @@
             <label class="field-label" for="mealQuery">メニュー名</label>
             <div class="inline-group">
               <input id="mealQuery" type="text" placeholder="例: 牛丼、唐揚げ定食、サラダチキン..." autocomplete="off" />
-              <button type="button" id="estimateTextBtn" class="btn btn-secondary">概算</button>
+              <div class="estimate-btn-group">
+                <button type="button" id="estimateTextBtn" class="btn btn-secondary">概算</button>
+                <button type="button" id="estimateTextAiBtn" class="btn btn-ai" title="Vertex AI (gemini-3.1-flash-lite) で高精度推定">✨ AI高精度</button>
+              </div>
             </div>
             <div class="quick-chips">
               <button type="button" class="chip" data-quick="おにぎり">おにぎり</button>
@@ -208,6 +240,10 @@
               <label class="field-label" for="mealDatetime">日時</label>
               <input id="mealDatetime" type="datetime-local" required />
             </div>
+            <div class="field-col full-col">
+              <label class="field-label" for="mealMemo">メモ（任意）</label>
+              <input id="mealMemo" type="text" placeholder="例: ご飯少なめ、外食など" />
+            </div>
           </div>
 
           <button type="submit" class="btn btn-primary btn-block mt-12">この内容で記録する</button>
@@ -254,7 +290,7 @@
         <!-- Custom SVG Chart -->
         <div id="chartContainer" class="chart-container"></div>
 
-        <div class="legend-row">
+        <div id="chartLegend" class="legend-row">
           <span class="legend-item"><i class="dot green"></i>良好</span>
           <span class="legend-item"><i class="dot amber"></i>基礎代謝未満</span>
           <span class="legend-item"><i class="dot orange"></i>やや超過</span>
@@ -271,6 +307,63 @@
       </div>
     </section>
   </main>
+
+  <!-- Edit Meal Modal -->
+  <div id="editMealModal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-content">
+      <div class="modal-header">
+        <h2>✏️ 食事記録を編集</h2>
+        <button type="button" id="closeEditMealBtn" class="btn-icon">✕</button>
+      </div>
+      <form id="editMealForm">
+        <input id="editMealId" type="hidden" />
+        <div class="nutrition-grid">
+          <div class="field-col full-col">
+            <label class="field-label" for="editMealName">メニュー名</label>
+            <input id="editMealName" type="text" required />
+          </div>
+          <div class="field-col">
+            <label class="field-label" for="editMealCalories">カロリー (kcal)</label>
+            <input id="editMealCalories" type="number" inputmode="numeric" min="0" max="5000" required />
+          </div>
+          <div class="field-col">
+            <label class="field-label" for="editMealType">食事区分</label>
+            <select id="editMealType">
+              <option value="朝食">朝食</option>
+              <option value="昼食">昼食</option>
+              <option value="夕食">夕食</option>
+              <option value="間食">間食</option>
+            </select>
+          </div>
+          <div class="field-col">
+            <label class="field-label" for="editMealProtein">タンパク質 (g)</label>
+            <input id="editMealProtein" type="number" inputmode="decimal" step="0.1" min="0" />
+          </div>
+          <div class="field-col">
+            <label class="field-label" for="editMealFat">脂質 (g)</label>
+            <input id="editMealFat" type="number" inputmode="decimal" step="0.1" min="0" />
+          </div>
+          <div class="field-col">
+            <label class="field-label" for="editMealCarbs">炭水化物 (g)</label>
+            <input id="editMealCarbs" type="number" inputmode="decimal" step="0.1" min="0" />
+          </div>
+          <div class="field-col">
+            <label class="field-label" for="editMealDatetime">日時</label>
+            <input id="editMealDatetime" type="datetime-local" required />
+          </div>
+          <div class="field-col full-col">
+            <label class="field-label" for="editMealMemo">メモ（任意）</label>
+            <input id="editMealMemo" type="text" placeholder="メモ" />
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" id="cancelEditMealBtn" class="btn btn-outline">キャンセル</button>
+          <button type="submit" class="btn btn-primary">変更を保存</button>
+        </div>
+      </form>
+    </div>
+  </div>
 
   <!-- Settings Modal -->
   <div id="settingsModal" class="modal hidden">
@@ -307,6 +400,9 @@
               <input id="settingTarget" type="number" inputmode="numeric" min="500" max="6000" required />
             </div>
           </div>
+          <p id="bmrTargetWarning" class="warning-text hidden">
+            ※ 目標カロリーが基礎代謝量を下回っています（良否判定では基礎代謝量が下限目標として扱われます）。
+          </p>
           <div class="quick-chips mt-8">
             <button type="button" class="chip" data-goal="diet">減量 (BMR×1.15)</button>
             <button type="button" class="chip" data-goal="maintain">維持 (BMR×1.35)</button>
@@ -315,18 +411,56 @@
         </div>
 
         <div class="settings-section">
-          <h3>2. 推定コスト設定（デフォルト0円）</h3>
+          <h3>2. PFC構成比ガイドライン設定 (%)</h3>
+          <p class="muted-text">目的に合わせたプリセット選択、または各栄養素の目標比率（下限〜上限%）を個別に調整できます：</p>
+          <div class="quick-chips mt-8">
+            <button type="button" class="chip" data-pfc-preset="standard">標準（厚労省基準）</button>
+            <button type="button" class="chip" data-pfc-preset="diet">減量・引き締め</button>
+            <button type="button" class="chip" data-pfc-preset="muscle">筋力維持・増量</button>
+            <button type="button" class="chip" data-pfc-preset="low_carb">ゆる糖質オフ</button>
+          </div>
+          <div class="pfc-range-grid mt-8">
+            <div class="pfc-range-row">
+              <span class="pfc-range-name">タンパク質 (P)</span>
+              <input id="settingPMin" type="number" inputmode="numeric" min="5" max="85" required />
+              <span class="range-sep">〜</span>
+              <input id="settingPMax" type="number" inputmode="numeric" min="5" max="85" required />
+              <span class="range-unit">%</span>
+            </div>
+            <div class="pfc-range-row">
+              <span class="pfc-range-name">脂質 (F)</span>
+              <input id="settingFMin" type="number" inputmode="numeric" min="5" max="85" required />
+              <span class="range-sep">〜</span>
+              <input id="settingFMax" type="number" inputmode="numeric" min="5" max="85" required />
+              <span class="range-unit">%</span>
+            </div>
+            <div class="pfc-range-row">
+              <span class="pfc-range-name">炭水化物 (C)</span>
+              <input id="settingCMin" type="number" inputmode="numeric" min="5" max="85" required />
+              <span class="range-sep">〜</span>
+              <input id="settingCMax" type="number" inputmode="numeric" min="5" max="85" required />
+              <span class="range-unit">%</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <h3>3. AI高精度推定（Vertex AI / APIキー不要）</h3>
           <label class="checkbox-row">
             <input id="settingUseAi" type="checkbox" />
-            <span>Gemini Flash-Lite APIを併用する（任意・低コストAI高精度モード）</span>
+            <span>標準の自動概算に Vertex AI (<code id="aiModelName">gemini-3.1-flash-lite</code>) を使う</span>
           </label>
-          <p class="muted-text">
-            OFFの場合は内蔵辞書＋画像特徴ローカル推定のみで動作し、APIコストは<strong>0円</strong>です。
+          <p class="muted-text mt-8">
+            OFFの場合は内蔵日本食辞書＋写真色味による<strong>0円ローカル推定</strong>が標準となり、必要な時だけ「✨ AI高精度」ボタンから1タップでAI推定を呼び出せます（Cloud Run IAM認証のためAPIキー設定は不要です）。
           </p>
-          <div class="field-col mt-8">
-            <label class="field-label" for="settingApiKey">Gemini APIキー（任意）</label>
-            <input id="settingApiKey" type="password" placeholder="未入力のままならローカル0円モード" />
-            <span id="apiKeyStatus" class="muted-text"></span>
+          <p id="vertexAiStatus" class="muted-text mt-8"></p>
+        </div>
+
+        <div class="settings-section">
+          <h3>4. ホーム画面に追加（アプリ化）</h3>
+          <div id="installSettingsArea">
+            <button type="button" id="installAppBtn" class="btn btn-outline">📱 ホーム画面に追加する</button>
+            <p id="installGuideText" class="muted-text mt-8"></p>
           </div>
         </div>
 
@@ -336,6 +470,17 @@
         </div>
       </form>
     </div>
+  </div>
+
+  <!-- PWA Install Banner (shown only when not in standalone mode and not dismissed) -->
+  <div id="installBanner" class="install-banner hidden">
+    <img src="/icon-192.png" alt="CalSnap" class="install-banner-icon" />
+    <div class="install-banner-body">
+      <strong>ホーム画面に追加してアプリ化</strong>
+      <span id="installBannerDesc" class="muted-text">1タップですぐに食事を記録できます</span>
+    </div>
+    <button type="button" id="installBannerBtn" class="btn btn-sm btn-primary">追加</button>
+    <button type="button" id="dismissInstallBannerBtn" class="btn-icon" aria-label="閉じる">✕</button>
   </div>
 
   <div id="toast" class="toast hidden"></div>

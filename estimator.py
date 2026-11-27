@@ -1,9 +1,20 @@
-import base64
 import json
+import os
 import re
+import sys
+import threading
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+
+DEFAULT_VERTEX_MODEL = "gemini-3.1-flash-lite"
+DEFAULT_VERTEX_LOCATION = "global"
+
+_cred_lock = threading.Lock()
+_cached_creds: Any = None
+_cached_project: Optional[str] = None
 
 
 # Curated Japanese & everyday meal dictionary:
@@ -280,9 +291,13 @@ def estimate_from_image_heuristic(
     2) Client-extracted RGB color/brightness profile (green ratio, warm/brown ratio, bright/white ratio)
     Returns a primary estimate + quick-pick candidate meals for one-tap correction.
     """
-    # If hint text or meaningful filename is available, try text estimation first
     clean_filename = re.sub(r"\.[a-zA-Z0-9]+$", "", filename or "")
-    clean_filename = re.sub(r"^(img|dsc|photo|pxl|screenshot|image)[-_0-9]*", "", clean_filename, flags=re.IGNORECASE).strip()
+    clean_filename = re.sub(
+        r"^(img|dsc|photo|pxl|screenshot|image)[-_0-9]*",
+        "",
+        clean_filename,
+        flags=re.IGNORECASE,
+    ).strip()
 
     combined_hint = hint_text.strip() or clean_filename
     if combined_hint:
@@ -292,7 +307,6 @@ def estimate_from_image_heuristic(
             res["note"] = f"写真＋ヒント「{combined_hint}」から概算（無料モード）。"
             return res
 
-    # Color-based heuristic (0 cost, runs without any API)
     cp = color_profile or {}
     green = float(cp.get("green_ratio", 0.2))
     warm = float(cp.get("warm_ratio", 0.35))
@@ -336,28 +350,140 @@ def estimate_from_image_heuristic(
         "carbs": round(base[4] * multiplier, 1),
         "confidence": "low",
         "method": "photo_color_heuristic",
-        "note": f"写真の色味（{profile_label}）から0円ローカル概算。下の候補から近い料理を選ぶと精度が上がります。",
+        "note": f"写真の色味（{profile_label}）から0円ローカル概算。下の候補から近い料理を選ぶか「AIで高精度推定」をお試しください。",
         "candidates": candidates,
     }
 
 
-def estimate_with_gemini(
-    api_key: str,
+def _env_project_id() -> str:
+    for key in ("VERTEX_AI_PROJECT", "GOOGLE_CLOUD_PROJECT", "FIRESTORE_PROJECT", "GCP_PROJECT_ID"):
+        val = os.environ.get(key, "").strip()
+        if val:
+            return val
+    return ""
+
+
+def is_vertex_ai_configured() -> bool:
+    """Fast non-blocking check whether GCP / Vertex AI environment appears available."""
+    if _env_project_id() or os.environ.get("K_SERVICE"):
+        return True
+    adc_env = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+    if adc_env and Path(adc_env).exists():
+        return True
+    default_adc = Path.home() / ".config" / "gcloud" / "application_default_credentials.json"
+    return default_adc.exists()
+
+
+def _get_gcp_access_token_and_project() -> Tuple[Optional[str], Optional[str]]:
+    """Acquire IAM OAuth2 token via google-auth ADC or Cloud Run metadata server."""
+    global _cached_creds, _cached_project
+
+    # 1) Try google-auth (installed with google-cloud-firestore / storage)
+    try:
+        import google.auth  # type: ignore
+        from google.auth.transport.requests import Request  # type: ignore
+
+        with _cred_lock:
+            if _cached_creds is None:
+                _cached_creds, _cached_project = google.auth.default(
+                    scopes=["https://www.googleapis.com/auth/cloud-platform"]
+                )
+            if not _cached_creds.valid or _cached_creds.expired:
+                _cached_creds.refresh(Request())
+            return _cached_creds.token, _cached_project
+    except Exception:
+        pass
+
+    # 2) Fallback: GCE / Cloud Run metadata server (pure stdlib)
+    headers = {"Metadata-Flavor": "Google"}
+    try:
+        token_req = urllib.request.Request(
+            "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+            headers=headers,
+        )
+        with urllib.request.urlopen(token_req, timeout=2) as resp:
+            token_data = json.loads(resp.read().decode("utf-8"))
+        token = str(token_data.get("access_token", "")).strip() or None
+
+        proj = _env_project_id() or None
+        if not proj:
+            proj_req = urllib.request.Request(
+                "http://metadata.google.internal/computeMetadata/v1/project/project-id",
+                headers=headers,
+            )
+            with urllib.request.urlopen(proj_req, timeout=2) as resp:
+                proj = resp.read().decode("utf-8").strip() or None
+        return token, proj
+    except Exception:
+        return None, None
+
+
+def _extract_json_text(body: Dict[str, Any]) -> str:
+    parts = body.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+    chosen = ""
+    for part in parts:
+        if isinstance(part, dict) and not part.get("thought") and part.get("text"):
+            chosen = str(part["text"])
+    text = chosen.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    return text.strip()
+
+
+def _normalize_ai_parsed(parsed: Any) -> Optional[Dict[str, Any]]:
+    """Normalize AI JSON output whether returned as a single dict or a list of dicts."""
+    if isinstance(parsed, dict):
+        return parsed
+    if isinstance(parsed, list):
+        items = [item for item in parsed if isinstance(item, dict)]
+        if not items:
+            return None
+        if len(items) == 1:
+            return items[0]
+        names = [str(it.get("matched_name", "")).strip() for it in items if str(it.get("matched_name", "")).strip()]
+        notes = [str(it.get("note", "")).strip() for it in items if str(it.get("note", "")).strip()]
+        return {
+            "matched_name": "・".join(names) if names else "AI識別セットメニュー",
+            "calories": sum(float(it.get("calories", 0) or 0) for it in items),
+            "protein": sum(float(it.get("protein", 0) or 0) for it in items),
+            "fat": sum(float(it.get("fat", 0) or 0) for it in items),
+            "carbs": sum(float(it.get("carbs", 0) or 0) for it in items),
+            "note": notes[0] if notes else "複数品目を合算してAI概算しました",
+        }
+    return None
+
+
+def estimate_with_vertex_ai(
     query: str = "",
     image_data_url: str = "",
     portion: str = "normal",
+    project_id: Optional[str] = None,
+    location: Optional[str] = None,
+    model: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """
-    Optional ultra-low-cost AI estimation using Gemini 2.5 Flash-Lite.
-    Only called if the user explicitly configures an API key and enables AI mode.
+    Low-cost AI estimation via Vertex AI (IAM / Cloud Run Service Account authentication).
+    Uses gemini-3.1-flash-lite on the global endpoint by default without requiring API keys.
     """
-    if not api_key:
+    token, detected_project = _get_gcp_access_token_and_project()
+    if not token:
+        print("[VertexAI] Could not obtain GCP access token.", file=sys.stderr)
         return None
+
+    proj = (project_id or _env_project_id() or detected_project or "").strip()
+    if not proj:
+        print("[VertexAI] GCP project ID is not configured.", file=sys.stderr)
+        return None
+
+    loc = (location or os.environ.get("VERTEX_AI_LOCATION", DEFAULT_VERTEX_LOCATION)).strip() or DEFAULT_VERTEX_LOCATION
+    mdl = (model or os.environ.get("VERTEX_AI_MODEL", DEFAULT_VERTEX_MODEL)).strip() or DEFAULT_VERTEX_MODEL
 
     portion_jp = {"small": "少なめ", "normal": "普通盛り", "large": "大盛り"}.get(portion, "普通盛り")
     prompt_text = (
         "あなたは栄養管理アシスタントです。提供された食事の名前または写真から、"
-        f"料理名と概算の栄養価（量: {portion_jp}）をJSONのみで返してください。"
+        f"料理名と1食分の合計栄養価（量: {portion_jp}）を単一のJSONオブジェクトのみで返してください（配列にはしないでください）。"
+        "複数品目が写っている場合はすべて合算してください。"
         "キーは必ず matched_name (文字列), calories (整数kcal), protein (小数g), fat (小数g), carbs (小数g), note (短い日本語説明) にしてください。"
     )
     if query:
@@ -371,43 +497,80 @@ def estimate_with_gemini(
             mime = "image/png"
         elif "image/webp" in header:
             mime = "image/webp"
-        parts.append({"inline_data": {"mime_type": mime, "data": b64}})
+        parts.append({"inlineData": {"mimeType": mime, "data": b64}})
 
     payload = {
-        "contents": [{"parts": parts}],
+        "contents": [{"role": "user", "parts": parts}],
         "generationConfig": {
             "temperature": 0.2,
-            "maxOutputTokens": 256,
+            "maxOutputTokens": 1024,
             "responseMimeType": "application/json",
+            "responseSchema": {
+                "type": "OBJECT",
+                "properties": {
+                    "matched_name": {"type": "STRING"},
+                    "calories": {"type": "INTEGER"},
+                    "protein": {"type": "NUMBER"},
+                    "fat": {"type": "NUMBER"},
+                    "carbs": {"type": "NUMBER"},
+                    "note": {"type": "STRING"},
+                },
+                "required": ["matched_name", "calories", "protein", "fat", "carbs", "note"],
+            },
         },
     }
 
+    host = "aiplatform.googleapis.com" if loc == "global" else f"{loc}-aiplatform.googleapis.com"
     url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"gemini-2.5-flash-lite:generateContent?key={api_key.strip()}"
+        f"https://{host}/v1/projects/{proj}/locations/{loc}/"
+        f"publishers/google/models/{mdl}:generateContent"
     )
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
         method="POST",
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=20) as resp:
             body = json.loads(resp.read().decode("utf-8"))
-        text = body["candidates"][0]["content"]["parts"][0]["text"]
-        parsed = json.loads(text)
+        text = _extract_json_text(body)
+        parsed_raw = json.loads(text)
+        parsed = _normalize_ai_parsed(parsed_raw)
+        if parsed is None:
+            print(f"[VertexAI] Unexpected JSON structure: {type(parsed_raw).__name__}", file=sys.stderr)
+            return None
         return {
             "matched_name": str(parsed.get("matched_name") or query or "AI識別メニュー"),
-            "calories": int(round(float(parsed.get("calories", 500)))),
-            "protein": round(float(parsed.get("protein", 18.0)), 1),
-            "fat": round(float(parsed.get("fat", 16.0)), 1),
-            "carbs": round(float(parsed.get("carbs", 65.0)), 1),
+            "calories": max(0, int(round(float(parsed.get("calories", 500))))),
+            "protein": max(0.0, round(float(parsed.get("protein", 18.0)), 1)),
+            "fat": max(0.0, round(float(parsed.get("fat", 16.0)), 1)),
+            "carbs": max(0.0, round(float(parsed.get("carbs", 65.0)), 1)),
             "confidence": "high",
-            "method": "gemini_flash_lite",
-            "note": str(parsed.get("note") or "Gemini Flash-Liteによる低コストAI概算"),
+            "method": "vertex_ai",
+            "note": str(parsed.get("note") or f"Vertex AI ({mdl}) によるAI概算"),
             "candidates": [],
         }
-    except (urllib.error.URLError, urllib.error.HTTPError, KeyError, ValueError, json.JSONDecodeError):
+    except urllib.error.HTTPError as err:
+        detail = ""
+        try:
+            detail = err.read().decode("utf-8", errors="replace")[:240]
+        except Exception:
+            pass
+        print(f"[VertexAI] HTTP {err.code} from {mdl} ({loc}): {detail}", file=sys.stderr)
+        return None
+    except (
+        urllib.error.URLError,
+        KeyError,
+        IndexError,
+        TypeError,
+        AttributeError,
+        ValueError,
+        json.JSONDecodeError,
+    ) as err:
+        print(f"[VertexAI] Failed to parse response: {err}", file=sys.stderr)
         return None

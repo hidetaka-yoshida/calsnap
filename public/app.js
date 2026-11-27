@@ -1,4 +1,11 @@
 (() => {
+  const DEFAULT_PFC_PRESETS = {
+    standard: { label: "標準（厚労省基準）", p_min: 13, p_max: 20, f_min: 20, f_max: 30, c_min: 50, c_max: 65 },
+    diet: { label: "減量・引き締め", p_min: 20, p_max: 30, f_min: 15, f_max: 25, c_min: 45, c_max: 55 },
+    muscle: { label: "筋力維持・増量", p_min: 25, p_max: 35, f_min: 15, f_max: 25, c_min: 45, c_max: 55 },
+    low_carb: { label: "ゆる糖質オフ", p_min: 20, p_max: 30, f_min: 30, f_max: 40, c_min: 30, c_max: 45 },
+  };
+
   const state = {
     period: "day",
     date: toLocalDateStr(new Date()),
@@ -8,12 +15,22 @@
     imageFilename: "",
     colorProfile: null,
     lastSource: "dictionary",
+    selectedPfcPreset: "standard",
     settings: {
       bmr: 1500,
       target_calories: 1800,
-      has_gemini_key: false,
-      gemini_api_key_masked: "",
       use_ai: false,
+      vertex_ai_available: false,
+      ai_model: "gemini-3.1-flash-lite",
+      pfc_preset: "standard",
+      pfc_preset_label: "標準（厚労省基準）",
+      p_min: 13,
+      p_max: 20,
+      f_min: 20,
+      f_max: 30,
+      c_min: 50,
+      c_max: 65,
+      pfc_presets: DEFAULT_PFC_PRESETS,
     },
   };
 
@@ -31,12 +48,26 @@
     return `${base}T${hh}:${mm}`;
   }
 
+  function defaultMealTypeForDate(d) {
+    const h = d.getHours();
+    if (h >= 4 && h < 10) return "朝食";
+    if (h >= 10 && h < 15) return "昼食";
+    if (h >= 15 && h < 17) return "間食";
+    return "夕食";
+  }
+
+  function applyDefaultMealTimeAndType() {
+    const now = new Date();
+    document.getElementById("mealDatetime").value = toLocalDatetimeStr(now);
+    document.getElementById("mealType").value = defaultMealTypeForDate(now);
+  }
+
   function showToast(msg) {
     const el = document.getElementById("toast");
     el.textContent = msg;
     el.classList.remove("hidden");
     clearTimeout(showToast._timer);
-    showToast._timer = setTimeout(() => el.classList.add("hidden"), 2600);
+    showToast._timer = setTimeout(() => el.classList.add("hidden"), 3000);
   }
 
   async function api(url, options = {}) {
@@ -48,18 +79,107 @@
       document.getElementById("authOverlay").classList.remove("hidden");
       throw new Error("AUTH_REQUIRED");
     }
+    const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`);
+      const err = new Error(data.error || `HTTP ${res.status}`);
+      err.userMessage = data.error || "";
+      throw err;
     }
-    return res.json();
+    return data;
+  }
+
+  const INSTALL_DISMISSED_KEY = "calsnap_install_dismissed";
+  let deferredInstallPrompt = null;
+
+  function isStandaloneMode() {
+    return (
+      window.matchMedia("(display-mode: standalone)").matches ||
+      window.navigator.standalone === true
+    );
+  }
+
+  function isIosBrowser() {
+    return /iPhone|iPad|iPod/i.test(navigator.userAgent);
+  }
+
+  function isMobileBrowser() {
+    return isIosBrowser() || /Android/i.test(navigator.userAgent);
+  }
+
+  function updateInstallUi() {
+    const banner = document.getElementById("installBanner");
+    const bannerDesc = document.getElementById("installBannerDesc");
+    const bannerBtn = document.getElementById("installBannerBtn");
+    const settingsBtn = document.getElementById("installAppBtn");
+    const guideText = document.getElementById("installGuideText");
+
+    if (isStandaloneMode()) {
+      banner.classList.add("hidden");
+      settingsBtn.classList.add("hidden");
+      guideText.textContent = "✅ ホーム画面のアプリとして起動中です。";
+      return;
+    }
+
+    settingsBtn.classList.remove("hidden");
+    if (deferredInstallPrompt) {
+      guideText.textContent = "ボタンを押すとブラウザの「ホーム画面に追加」ダイアログが開きます。";
+      bannerDesc.textContent = "1タップですぐに食事を記録できます";
+      bannerBtn.textContent = "追加";
+    } else if (isIosBrowser()) {
+      guideText.textContent = "Safari下部の共有ボタン（□↑）→「ホーム画面に追加」をタップしてください。";
+      bannerDesc.textContent = "共有ボタン（□↑）→「ホーム画面に追加」";
+      bannerBtn.textContent = "手順";
+    } else {
+      guideText.textContent = "ブラウザのメニュー（⋮）から「ホーム画面に追加」または「アプリをインストール」を選択できます。";
+      bannerDesc.textContent = "メニューから「ホーム画面に追加」できます";
+      bannerBtn.textContent = "方法";
+    }
+
+    const dismissed = localStorage.getItem(INSTALL_DISMISSED_KEY) === "1";
+    const shouldShowBanner = !dismissed && (Boolean(deferredInstallPrompt) || isMobileBrowser());
+    banner.classList.toggle("hidden", !shouldShowBanner);
+  }
+
+  async function triggerInstallAction() {
+    if (deferredInstallPrompt) {
+      deferredInstallPrompt.prompt();
+      const { outcome } = await deferredInstallPrompt.userChoice.catch(() => ({ outcome: "dismissed" }));
+      deferredInstallPrompt = null;
+      if (outcome === "accepted") {
+        localStorage.setItem(INSTALL_DISMISSED_KEY, "1");
+        showToast("ホーム画面に追加しました");
+      }
+      updateInstallUi();
+      return;
+    }
+    if (isIosBrowser()) {
+      showToast("画面下の共有ボタン（□↑）→「ホーム画面に追加」をタップしてください");
+    } else {
+      showToast("ブラウザ右上のメニュー（⋮）→「ホーム画面に追加」を選択してください");
+    }
   }
 
   // --- Initialization ---
   document.addEventListener("DOMContentLoaded", async () => {
-    document.getElementById("mealDatetime").value = toLocalDatetimeStr(new Date());
+    applyDefaultMealTimeAndType();
     document.getElementById("datePicker").value = state.date;
 
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
+    }
+    window.addEventListener("beforeinstallprompt", (e) => {
+      e.preventDefault();
+      deferredInstallPrompt = e;
+      updateInstallUi();
+    });
+    window.addEventListener("appinstalled", () => {
+      deferredInstallPrompt = null;
+      localStorage.setItem(INSTALL_DISMISSED_KEY, "1");
+      updateInstallUi();
+    });
+
     bindEvents();
+    updateInstallUi();
     const authStatus = await api("/api/auth/status").catch(() => ({
       auth_mode: "none",
       auth_required: false,
@@ -176,7 +296,7 @@
     document.querySelectorAll("[data-quick]").forEach((chip) => {
       chip.addEventListener("click", () => {
         document.getElementById("mealQuery").value = chip.dataset.quick;
-        runEstimate("text");
+        runEstimate("text", false);
       });
     });
 
@@ -187,22 +307,24 @@
         document.querySelectorAll("[data-portion]").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         if (state.inputTab === "text" && document.getElementById("mealQuery").value.trim()) {
-          runEstimate("text");
+          runEstimate("text", false);
         } else if (state.inputTab === "photo" && state.imageDataUrl) {
-          runEstimate("photo");
+          runEstimate("photo", false);
         }
       });
     });
 
-    document.getElementById("estimateTextBtn").addEventListener("click", () => runEstimate("text"));
+    document.getElementById("estimateTextBtn").addEventListener("click", () => runEstimate("text", false));
+    document.getElementById("estimateTextAiBtn").addEventListener("click", () => runEstimate("text", true));
     document.getElementById("mealQuery").addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
         e.preventDefault();
-        runEstimate("text");
+        runEstimate("text", false);
       }
     });
 
-    document.getElementById("estimatePhotoBtn").addEventListener("click", () => runEstimate("photo"));
+    document.getElementById("estimatePhotoBtn").addEventListener("click", () => runEstimate("photo", false));
+    document.getElementById("estimatePhotoAiBtn").addEventListener("click", () => runEstimate("photo", true));
 
     // Photo drop, direct camera & album input
     const dropZone = document.getElementById("dropZone");
@@ -281,6 +403,12 @@
     // Meal form submit
     document.getElementById("mealForm").addEventListener("submit", saveMeal);
 
+    // Edit Meal modal events
+    document.getElementById("closeEditMealBtn").addEventListener("click", closeEditMeal);
+    document.getElementById("cancelEditMealBtn").addEventListener("click", closeEditMeal);
+    document.querySelector("#editMealModal .modal-backdrop").addEventListener("click", closeEditMeal);
+    document.getElementById("editMealForm").addEventListener("submit", submitEditMeal);
+
     // Period tabs & date nav
     document.querySelectorAll("[data-period]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -311,6 +439,15 @@
     document.getElementById("cancelSettingsBtn").addEventListener("click", closeSettings);
     document.querySelector("#settingsModal .modal-backdrop").addEventListener("click", closeSettings);
     document.getElementById("settingsForm").addEventListener("submit", saveSettings);
+    document.getElementById("installAppBtn").addEventListener("click", triggerInstallAction);
+    document.getElementById("installBannerBtn").addEventListener("click", triggerInstallAction);
+    document.getElementById("dismissInstallBannerBtn").addEventListener("click", () => {
+      localStorage.setItem(INSTALL_DISMISSED_KEY, "1");
+      document.getElementById("installBanner").classList.add("hidden");
+    });
+
+    document.getElementById("settingBmr").addEventListener("input", checkBmrTargetWarning);
+    document.getElementById("settingTarget").addEventListener("input", checkBmrTargetWarning);
 
     document.getElementById("calcBmrBtn").addEventListener("click", () => {
       const sex = document.getElementById("calcSex").value;
@@ -321,6 +458,7 @@
       const bmr = Math.round(10 * w + 6.25 * h - 5 * age + (sex === "male" ? 5 : -161));
       document.getElementById("settingBmr").value = bmr;
       document.getElementById("settingTarget").value = Math.round(bmr * 1.25);
+      checkBmrTargetWarning();
       showToast(`基礎代謝量を ${bmr} kcal として計算しました`);
     });
 
@@ -329,8 +467,69 @@
         const bmr = Number(document.getElementById("settingBmr").value) || 1500;
         const mult = { diet: 1.15, maintain: 1.35, bulk: 1.55 }[btn.dataset.goal] || 1.25;
         document.getElementById("settingTarget").value = Math.round(bmr * mult);
+        checkBmrTargetWarning();
       });
     });
+
+    // PFC preset chips & custom input sync
+    document.querySelectorAll("[data-pfc-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = btn.dataset.pfcPreset;
+        const presets = state.settings.pfc_presets || DEFAULT_PFC_PRESETS;
+        const pr = presets[key];
+        if (!pr) return;
+        state.selectedPfcPreset = key;
+        document.getElementById("settingPMin").value = pr.p_min;
+        document.getElementById("settingPMax").value = pr.p_max;
+        document.getElementById("settingFMin").value = pr.f_min;
+        document.getElementById("settingFMax").value = pr.f_max;
+        document.getElementById("settingCMin").value = pr.c_min;
+        document.getElementById("settingCMax").value = pr.c_max;
+        syncPfcPresetChipHighlight();
+      });
+    });
+
+    ["settingPMin", "settingPMax", "settingFMin", "settingFMax", "settingCMin", "settingCMax"].forEach((id) => {
+      document.getElementById(id).addEventListener("input", () => {
+        state.selectedPfcPreset = detectMatchingPfcPreset();
+        syncPfcPresetChipHighlight();
+      });
+    });
+  }
+
+  function detectMatchingPfcPreset() {
+    const pMin = Number(document.getElementById("settingPMin").value);
+    const pMax = Number(document.getElementById("settingPMax").value);
+    const fMin = Number(document.getElementById("settingFMin").value);
+    const fMax = Number(document.getElementById("settingFMax").value);
+    const cMin = Number(document.getElementById("settingCMin").value);
+    const cMax = Number(document.getElementById("settingCMax").value);
+    const presets = state.settings.pfc_presets || DEFAULT_PFC_PRESETS;
+    for (const [key, pr] of Object.entries(presets)) {
+      if (
+        pMin === pr.p_min &&
+        pMax === pr.p_max &&
+        fMin === pr.f_min &&
+        fMax === pr.f_max &&
+        cMin === pr.c_min &&
+        cMax === pr.c_max
+      ) {
+        return key;
+      }
+    }
+    return "custom";
+  }
+
+  function syncPfcPresetChipHighlight() {
+    document.querySelectorAll("[data-pfc-preset]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.pfcPreset === state.selectedPfcPreset);
+    });
+  }
+
+  function checkBmrTargetWarning() {
+    const bmr = Number(document.getElementById("settingBmr").value) || 0;
+    const target = Number(document.getElementById("settingTarget").value) || 0;
+    document.getElementById("bmrTargetWarning").classList.toggle("hidden", !(target > 0 && target < bmr));
   }
 
   function shiftDate(dir) {
@@ -396,7 +595,7 @@
         document.getElementById("photoPreview").src = state.imageDataUrl;
         document.getElementById("dropPlaceholder").classList.add("hidden");
         document.getElementById("photoPreviewWrap").classList.remove("hidden");
-        runEstimate("photo");
+        runEstimate("photo", false);
       };
       img.src = reader.result;
     };
@@ -414,12 +613,38 @@
     document.getElementById("dropPlaceholder").classList.remove("hidden");
   }
 
-  async function runEstimate(mode) {
+  function setEstimateButtonsLoading(isLoading, forceAi) {
+    const ids = ["estimatePhotoBtn", "estimatePhotoAiBtn", "estimateTextBtn", "estimateTextAiBtn"];
+    ids.forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.disabled = isLoading;
+    });
+    if (forceAi) {
+      const activeAiBtn = document.getElementById(
+        state.inputTab === "photo" ? "estimatePhotoAiBtn" : "estimateTextAiBtn"
+      );
+      if (activeAiBtn) {
+        activeAiBtn.textContent = isLoading ? "⏳ AI推定中..." : "✨ AI高精度";
+      }
+    }
+  }
+
+  async function runEstimate(mode, forceAi = false) {
     const query =
       mode === "photo"
         ? document.getElementById("photoHint").value.trim()
         : document.getElementById("mealQuery").value.trim();
 
+    if (forceAi && mode === "photo" && !state.imageDataUrl && !query) {
+      showToast("先に写真を撮影・選択するか、補足ヒントを入力してください");
+      return;
+    }
+    if (forceAi && mode === "text" && !query) {
+      showToast("メニュー名を入力してください");
+      return;
+    }
+
+    setEstimateButtonsLoading(true, forceAi);
     try {
       const res = await api("/api/estimate", {
         method: "POST",
@@ -429,6 +654,7 @@
           image_data_url: mode === "photo" ? state.imageDataUrl : "",
           filename: mode === "photo" ? state.imageFilename : "",
           color_profile: mode === "photo" ? state.colorProfile : null,
+          force_ai: forceAi,
         }),
       });
 
@@ -462,7 +688,9 @@
         });
       }
     } catch (err) {
-      showToast("概算に失敗しました");
+      showToast(err.userMessage || "概算に失敗しました");
+    } finally {
+      setEstimateButtonsLoading(false, forceAi);
     }
   }
 
@@ -476,6 +704,7 @@
       carbs: Number(document.getElementById("mealCarbs").value) || 0,
       meal_type: document.getElementById("mealType").value,
       eaten_at: document.getElementById("mealDatetime").value,
+      memo: document.getElementById("mealMemo").value.trim(),
       source: state.lastSource,
       image_data_url: state.inputTab === "photo" ? state.imageDataUrl : "",
     };
@@ -486,24 +715,72 @@
         body: JSON.stringify(payload),
       });
       showToast("食事を記録しました");
-      // Switch view date to the recorded date so user sees it right away
       if (payload.eaten_at) {
         state.date = payload.eaten_at.slice(0, 10);
         document.getElementById("datePicker").value = state.date;
       }
       document.getElementById("mealQuery").value = "";
       document.getElementById("photoHint").value = "";
+      document.getElementById("mealMemo").value = "";
       document.getElementById("estimateBox").classList.add("hidden");
+      applyDefaultMealTimeAndType();
       clearPhoto();
       await refreshSummary();
     } catch (err) {
-      showToast("記録の保存に失敗しました");
+      showToast(err.userMessage || "記録の保存に失敗しました");
     }
   }
 
-  async function deleteMeal(id) {
+  function openEditMeal(meal) {
+    document.getElementById("editMealId").value = meal.id;
+    document.getElementById("editMealName").value = meal.name || "";
+    document.getElementById("editMealCalories").value = meal.calories ?? 0;
+    document.getElementById("editMealType").value = meal.meal_type || "昼食";
+    document.getElementById("editMealProtein").value = meal.protein ?? 0;
+    document.getElementById("editMealFat").value = meal.fat ?? 0;
+    document.getElementById("editMealCarbs").value = meal.carbs ?? 0;
+    document.getElementById("editMealDatetime").value = String(meal.eaten_at || "").slice(0, 16);
+    document.getElementById("editMealMemo").value = meal.memo || "";
+    document.getElementById("editMealModal").classList.remove("hidden");
+  }
+
+  function closeEditMeal() {
+    document.getElementById("editMealModal").classList.add("hidden");
+  }
+
+  async function submitEditMeal(e) {
+    e.preventDefault();
+    const id = document.getElementById("editMealId").value;
+    if (!id) return;
+    const payload = {
+      name: document.getElementById("editMealName").value.trim() || "食事",
+      calories: Number(document.getElementById("editMealCalories").value) || 0,
+      meal_type: document.getElementById("editMealType").value,
+      protein: Number(document.getElementById("editMealProtein").value) || 0,
+      fat: Number(document.getElementById("editMealFat").value) || 0,
+      carbs: Number(document.getElementById("editMealCarbs").value) || 0,
+      eaten_at: document.getElementById("editMealDatetime").value,
+      memo: document.getElementById("editMealMemo").value.trim(),
+    };
     try {
-      await api(`/api/meals/${id}`, { method: "DELETE" });
+      await api(`/api/meals/${encodeURIComponent(id)}`, {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      });
+      closeEditMeal();
+      showToast("記録を更新しました");
+      await refreshSummary();
+    } catch (err) {
+      showToast(err.userMessage || "更新に失敗しました");
+    }
+  }
+
+  async function deleteMeal(meal) {
+    if (!window.confirm(`「${meal.name}（${meal.calories} kcal）」の記録を削除しますか？`)) {
+      return;
+    }
+    try {
+      await api(`/api/meals/${encodeURIComponent(meal.id)}`, { method: "DELETE" });
       showToast("記録を削除しました");
       await refreshSummary();
     } catch (err) {
@@ -567,19 +844,75 @@
     };
     bar.style.backgroundColor = colorMap[j.color] || "var(--green)";
 
-    // PFC
+    // PFC Balance, Target Zones & Deviation Comment
     const p = data.protein || 0;
     const f = data.fat || 0;
     const c = data.carbs || 0;
-    const totalPfcCal = Math.max(1, p * 4 + f * 9 + c * 4);
-    document.getElementById("pVal").textContent = `${p.toFixed(1)} g (${Math.round((p * 400) / totalPfcCal)}%)`;
-    document.getElementById("fVal").textContent = `${f.toFixed(1)} g (${Math.round((f * 900) / totalPfcCal)}%)`;
-    document.getElementById("cVal").textContent = `${c.toFixed(1)} g (${Math.round((c * 400) / totalPfcCal)}%)`;
+    const mealCount = (data.meals || []).length;
+    const g = data.pfc_guidelines || state.settings;
+    const pj = data.pfc_judgment || {
+      status: "no_data",
+      label: "記録なし",
+      color: "gray",
+      ratios: { p: 0, f: 0, c: 0 },
+      nutrient_status: { p: "none", f: "none", c: "none" },
+      comment: "食事を記録すると、ガイドラインに対するPFCバランス診断が表示されます。",
+    };
 
-    document.getElementById("pBar").style.width = `${Math.min(100, (p * 400) / totalPfcCal)}%`;
-    document.getElementById("fBar").style.width = `${Math.min(100, (f * 900) / totalPfcCal)}%`;
-    document.getElementById("cBar").style.width = `${Math.min(100, (c * 400) / totalPfcCal)}%`;
-    document.getElementById("mealCountLabel").textContent = `${(data.meals || []).length}件の記録`;
+    document.getElementById("pfcPresetBadge").textContent = g.pfc_preset_label || "標準（厚労省基準）";
+    document.getElementById("mealCountLabel").textContent = `(${mealCount}件)`;
+
+    const pfcBadge = document.getElementById("pfcJudgmentBadge");
+    pfcBadge.textContent = pj.label;
+    pfcBadge.className = `status-pill ${pj.color}`;
+
+    document.getElementById("pGuide").textContent = `目安 ${g.p_min}〜${g.p_max}%`;
+    document.getElementById("fGuide").textContent = `目安 ${g.f_min}〜${g.f_max}%`;
+    document.getElementById("cGuide").textContent = `目安 ${g.c_min}〜${g.c_max}%`;
+
+    const setZone = (elId, lo, hi) => {
+      const el = document.getElementById(elId);
+      const left = Math.max(0, Math.min(100, lo));
+      const width = Math.max(1, Math.min(100 - left, hi - lo));
+      el.style.left = `${left}%`;
+      el.style.width = `${width}%`;
+      el.title = `適正目安: ${lo}% 〜 ${hi}%`;
+    };
+    setZone("pTargetZone", g.p_min, g.p_max);
+    setZone("fTargetZone", g.f_min, g.f_max);
+    setZone("cTargetZone", g.c_min, g.c_max);
+
+    const pPct = mealCount > 0 ? pj.ratios.p : 0;
+    const fPct = mealCount > 0 ? pj.ratios.f : 0;
+    const cPct = mealCount > 0 ? pj.ratios.c : 0;
+
+    const pValEl = document.getElementById("pVal");
+    const fValEl = document.getElementById("fVal");
+    const cValEl = document.getElementById("cVal");
+    pValEl.textContent = `${p.toFixed(1)} g (${Math.round(pPct)}%)`;
+    fValEl.textContent = `${f.toFixed(1)} g (${Math.round(fPct)}%)`;
+    cValEl.textContent = `${c.toFixed(1)} g (${Math.round(cPct)}%)`;
+
+    const isFullEval = pj.status !== "in_progress" && pj.status !== "no_data";
+    const isMajor = (st) => isFullEval && (st === "too_low" || st === "too_high");
+
+    pValEl.classList.toggle("pfc-warn", isMajor(pj.nutrient_status.p));
+    fValEl.classList.toggle("pfc-warn", isMajor(pj.nutrient_status.f));
+    cValEl.classList.toggle("pfc-warn", isMajor(pj.nutrient_status.c));
+
+    const pBar = document.getElementById("pBar");
+    const fBar = document.getElementById("fBar");
+    const cBar = document.getElementById("cBar");
+    pBar.style.width = `${Math.min(100, pPct)}%`;
+    fBar.style.width = `${Math.min(100, fPct)}%`;
+    cBar.style.width = `${Math.min(100, cPct)}%`;
+    pBar.classList.toggle("pfc-fill-alert", isMajor(pj.nutrient_status.p));
+    fBar.classList.toggle("pfc-fill-alert", isMajor(pj.nutrient_status.f));
+    cBar.classList.toggle("pfc-fill-alert", isMajor(pj.nutrient_status.c));
+
+    const commentBox = document.getElementById("pfcCommentBox");
+    commentBox.textContent = pj.comment;
+    commentBox.className = `pfc-comment-box ${pj.color}`;
   }
 
   function renderPeriodStats(data) {
@@ -599,21 +932,49 @@
 
   function renderChart(data) {
     const container = document.getElementById("chartContainer");
+    const legendEl = document.getElementById("chartLegend");
     const bmr = data.bmr;
     const target = Math.max(data.target_calories, bmr);
 
-    // For 'day', show meal-by-meal bars if meals exist, otherwise the single day bar
+    const isDay = data.period === "day";
+    const isMonth = data.period === "month";
+
     let items = [];
-    if (data.period === "day") {
-      if (data.meals && data.meals.length > 0) {
-        items = data.meals.map((m) => ({
-          label: `${m.meal_type} (${m.eaten_at.slice(11, 16)})`,
-          calories: m.calories,
-          color: "#3b82f6",
-          tooltip: `${m.name}: ${m.calories} kcal`,
-        }));
-      } else {
-        items = [{ label: data.date.slice(5), calories: 0, color: "#cbd5e1", tooltip: "記録なし" }];
+    if (isDay) {
+      const mealColorMap = {
+        朝食: "#0ea5e9",
+        昼食: "#10b981",
+        夕食: "#6366f1",
+        間食: "#f59e0b",
+      };
+      const defaultGroups = ["朝食", "昼食", "夕食", "間食"].map((mt) => ({
+        meal_type: mt,
+        calories: 0,
+        count: 0,
+        items: [],
+      }));
+      const groups = Array.isArray(data.meal_groups) && data.meal_groups.length === 4
+        ? data.meal_groups
+        : defaultGroups;
+
+      items = groups.map((g) => ({
+        label: g.count > 0 ? `${g.meal_type} (${g.count}品)` : g.meal_type,
+        calories: g.calories || 0,
+        count: g.count || 0,
+        color: g.count > 0 ? (mealColorMap[g.meal_type] || "#3b82f6") : "#cbd5e1",
+        tooltip:
+          g.count > 0
+            ? `${g.meal_type}（${g.count}品・計 ${g.calories} kcal）: ${(g.items || []).join("、")}`
+            : `${g.meal_type}: 記録なし`,
+      }));
+
+      if (legendEl) {
+        legendEl.innerHTML =
+          `<span class="legend-item"><i class="dot breakfast"></i>朝食</span>` +
+          `<span class="legend-item"><i class="dot lunch"></i>昼食</span>` +
+          `<span class="legend-item"><i class="dot dinner"></i>夕食</span>` +
+          `<span class="legend-item"><i class="dot snack"></i>間食</span>` +
+          `<span class="legend-item muted-text">※同じ食事区分の複数品目を合算表示</span>`;
       }
     } else {
       const colorMap = {
@@ -625,29 +986,41 @@
         gray: "#cbd5e1",
       };
       items = (data.days || []).map((d) => ({
-        label: data.period === "month" ? d.date.slice(8) : d.label,
+        label: isMonth ? d.date.slice(8) : d.label,
         calories: d.calories,
+        count: d.count || 0,
         color: colorMap[d.judgment.color] || "#10b981",
         tooltip: `${d.date}: ${d.calories} kcal (${d.judgment.label})`,
       }));
+
+      if (legendEl) {
+        legendEl.innerHTML =
+          `<span class="legend-item"><i class="dot green"></i>良好</span>` +
+          `<span class="legend-item"><i class="dot amber"></i>基礎代謝未満</span>` +
+          `<span class="legend-item"><i class="dot orange"></i>やや超過</span>` +
+          `<span class="legend-item"><i class="dot red"></i>超過</span>` +
+          `<span class="legend-item"><i class="line-legend bmr"></i>基礎代謝</span>` +
+          `<span class="legend-item"><i class="line-legend target"></i>目標</span>`;
+      }
     }
 
-    const isMonth = data.period === "month";
-    const width = isMonth ? Math.max(560, items.length * 20) : Math.max(300, items.length * 46);
-    const height = 200;
+    const width = isMonth ? Math.max(560, items.length * 20) : isDay ? 360 : Math.max(320, items.length * 46);
+    const height = 205;
     const padL = 40;
     const padR = 12;
-    const padT = 16;
+    const padT = isDay ? 26 : 16;
     const padB = 28;
     const plotW = width - padL - padR;
     const plotH = height - padT - padB;
 
     const maxItemCal = Math.max(...items.map((i) => i.calories), 0);
-    const yMax = Math.max(target * 1.25, maxItemCal * 1.12, 1000);
+    const yMax = isDay
+      ? Math.max(maxItemCal * 1.22, Math.round(target * 0.5), 600)
+      : Math.max(target * 1.25, maxItemCal * 1.12, 1000);
 
     const yPos = (val) => padT + plotH - (val / yMax) * plotH;
     const step = plotW / items.length;
-    const barW = Math.max(8, Math.min(34, step * 0.62));
+    const barW = isDay ? Math.min(48, step * 0.58) : Math.max(8, Math.min(34, step * 0.62));
 
     const svgStyle = isMonth
       ? `style="display:block; min-width:${width}px;"`
@@ -666,17 +1039,23 @@
     items.forEach((it, idx) => {
       const x = padL + idx * step + (step - barW) / 2;
       const y = yPos(it.calories);
-      const h = Math.max(0, padT + plotH - y);
+      const rawH = Math.max(0, padT + plotH - y);
+      const drawH = isDay && it.calories === 0 ? 2 : rawH;
+      const drawY = isDay && it.calories === 0 ? padT + plotH - 2 : y;
+
       svg += `<g><title>${escapeXml(it.tooltip)}</title>`;
-      svg += `<rect x="${x}" y="${y}" width="${barW}" height="${h}" rx="4" fill="${it.color}" />`;
-      if (data.period !== "month" || idx % 2 === 0) {
+      svg += `<rect x="${x}" y="${drawY}" width="${barW}" height="${drawH}" rx="4" fill="${it.color}" />`;
+      if (isDay && it.calories > 0) {
+        svg += `<text x="${x + barW / 2}" y="${Math.max(12, drawY - 6)}" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e293b">${it.calories} kcal</text>`;
+      }
+      if (!isMonth || idx % 2 === 0) {
         svg += `<text x="${x + barW / 2}" y="${height - 8}" text-anchor="middle" font-size="10" fill="#64748b">${escapeXml(it.label)}</text>`;
       }
       svg += `</g>`;
     });
 
     // BMR & Target reference lines (for week/month daily comparison)
-    if (data.period !== "day") {
+    if (!isDay) {
       const yBmr = yPos(bmr);
       const yTarget = yPos(target);
       svg += `<line x1="${padL}" y1="${yBmr}" x2="${width - padR}" y2="${yBmr}" stroke="#d97706" stroke-width="1.5" />`;
@@ -729,6 +1108,12 @@
 
       info.appendChild(title);
       info.appendChild(meta);
+      if (m.memo) {
+        const memoEl = document.createElement("div");
+        memoEl.className = "meal-memo";
+        memoEl.textContent = `📝 ${m.memo}`;
+        info.appendChild(memoEl);
+      }
       left.appendChild(info);
 
       const right = document.createElement("div");
@@ -738,13 +1123,20 @@
       kcal.className = "meal-kcal";
       kcal.textContent = `${m.calories} kcal`;
 
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "btn btn-sm btn-outline";
+      editBtn.textContent = "編集";
+      editBtn.addEventListener("click", () => openEditMeal(m));
+
       const delBtn = document.createElement("button");
       delBtn.type = "button";
       delBtn.className = "btn btn-sm btn-outline";
       delBtn.textContent = "削除";
-      delBtn.addEventListener("click", () => deleteMeal(m.id));
+      delBtn.addEventListener("click", () => deleteMeal(m));
 
       right.appendChild(kcal);
+      right.appendChild(editBtn);
       right.appendChild(delBtn);
 
       item.appendChild(left);
@@ -765,8 +1157,9 @@
 
   function updateModeBadge() {
     const badge = document.getElementById("modeBadge");
-    if (state.settings.use_ai && state.settings.has_gemini_key) {
-      badge.textContent = "運用コスト: 低コストAI併用 (Gemini Flash-Lite)";
+    const modelName = state.settings.ai_model || "gemini-3.1-flash-lite";
+    if (state.settings.use_ai) {
+      badge.textContent = `Vertex AI 併用 (${modelName})`;
       badge.classList.add("ai-on");
     } else {
       badge.textContent = "運用コスト: 0円（ローカル推定）";
@@ -778,10 +1171,21 @@
     document.getElementById("settingBmr").value = state.settings.bmr;
     document.getElementById("settingTarget").value = state.settings.target_calories;
     document.getElementById("settingUseAi").checked = Boolean(state.settings.use_ai);
-    document.getElementById("settingApiKey").value = "";
-    document.getElementById("apiKeyStatus").textContent = state.settings.has_gemini_key
-      ? `現在のキー: ${state.settings.gemini_api_key_masked}（変更する場合のみ入力）`
-      : "未設定（完全無料モードで動作中）";
+    document.getElementById("settingPMin").value = state.settings.p_min ?? 13;
+    document.getElementById("settingPMax").value = state.settings.p_max ?? 20;
+    document.getElementById("settingFMin").value = state.settings.f_min ?? 20;
+    document.getElementById("settingFMax").value = state.settings.f_max ?? 30;
+    document.getElementById("settingCMin").value = state.settings.c_min ?? 50;
+    document.getElementById("settingCMax").value = state.settings.c_max ?? 65;
+    state.selectedPfcPreset = state.settings.pfc_preset || detectMatchingPfcPreset();
+    syncPfcPresetChipHighlight();
+
+    document.getElementById("aiModelName").textContent = state.settings.ai_model || "gemini-3.1-flash-lite";
+    document.getElementById("vertexAiStatus").textContent = state.settings.vertex_ai_available
+      ? "✅ GCP / Vertex AI 認証環境が検出されています（APIキー不要で利用可能）"
+      : "ℹ️ 現在はローカル未認証環境です（Cloud Run デプロイ時または gcloud ADC 設定時に Vertex AI が有効になります）";
+    checkBmrTargetWarning();
+    updateInstallUi();
     document.getElementById("settingsModal").classList.remove("hidden");
   }
 
@@ -791,15 +1195,25 @@
 
   async function saveSettings(e) {
     e.preventDefault();
+    const pMin = Number(document.getElementById("settingPMin").value) || 13;
+    const pMax = Math.max(pMin, Number(document.getElementById("settingPMax").value) || 20);
+    const fMin = Number(document.getElementById("settingFMin").value) || 20;
+    const fMax = Math.max(fMin, Number(document.getElementById("settingFMax").value) || 30);
+    const cMin = Number(document.getElementById("settingCMin").value) || 50;
+    const cMax = Math.max(cMin, Number(document.getElementById("settingCMax").value) || 65);
+
     const payload = {
       bmr: Number(document.getElementById("settingBmr").value) || 1500,
       target_calories: Number(document.getElementById("settingTarget").value) || 1800,
       use_ai: document.getElementById("settingUseAi").checked,
+      pfc_preset: state.selectedPfcPreset || "custom",
+      p_min: pMin,
+      p_max: pMax,
+      f_min: fMin,
+      f_max: fMax,
+      c_min: cMin,
+      c_max: cMax,
     };
-    const keyInput = document.getElementById("settingApiKey").value.trim();
-    if (keyInput) {
-      payload.gemini_api_key = keyInput;
-    }
 
     try {
       state.settings = await api("/api/settings", {
