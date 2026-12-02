@@ -503,14 +503,22 @@ class HttpServerIntegrationTests(unittest.TestCase):
         try:
             s_client.sendall(raw_request)
             s_client.shutdown(socket.SHUT_WR)
-            self.handler_cls(s_server, ("127.0.0.1", 12345), None)
-            s_server.close()
+
+            def _serve():
+                try:
+                    self.handler_cls(s_server, ("127.0.0.1", 12345), None)
+                finally:
+                    s_server.close()
+
+            t = threading.Thread(target=_serve, daemon=True)
+            t.start()
             chunks = []
             while True:
                 data = s_client.recv(65536)
                 if not data:
                     break
                 chunks.append(data)
+            t.join(timeout=2)
             resp = b"".join(chunks).decode("utf-8", errors="replace")
             head, _, body = resp.partition("\r\n\r\n")
             return head, body
@@ -557,6 +565,57 @@ class HttpServerIntegrationTests(unittest.TestCase):
             + f"Content-Length: {server.MAX_JSON_BODY_BYTES + 100}\r\n\r\n{{}}".encode("ascii")
         )
         self.assertIn("413", o_head)
+
+    def test_security_headers_csrf_origin_and_numeric_validation(self):
+        # 1) HTML response includes CSP & security headers
+        idx_head, _ = self._dispatch(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        self.assertIn("200 OK", idx_head)
+        self.assertIn("X-Content-Type-Options: nosniff", idx_head)
+        self.assertIn("X-Frame-Options: DENY", idx_head)
+        self.assertIn("Content-Security-Policy:", idx_head)
+
+        # Login to get valid session cookie
+        login_body = json.dumps({"passcode": "9876"}).encode("utf-8")
+        head, _ = self._dispatch(
+            b"POST /api/auth/login HTTP/1.1\r\n"
+            b"Host: calsnap.example.com\r\n"
+            b"Origin: https://calsnap.example.com\r\n"
+            b"Content-Type: application/json\r\n"
+            + f"Content-Length: {len(login_body)}\r\n\r\n".encode("ascii")
+            + login_body
+        )
+        self.assertIn("200 OK", head)
+        cookie_pair = ""
+        for line in head.split("\r\n"):
+            if line.lower().startswith("set-cookie:"):
+                cookie_pair = line.split(":", 1)[1].strip().split(";", 1)[0]
+                break
+
+        # 2) Cross-origin POST/PUT/DELETE is rejected with 403
+        bad_meal = json.dumps({"name": "おにぎり", "calories": 180}).encode("utf-8")
+        csrf_head, _ = self._dispatch(
+            b"POST /api/meals HTTP/1.1\r\n"
+            b"Host: calsnap.example.com\r\n"
+            b"Origin: https://evil.example.net\r\n"
+            b"Content-Type: application/json\r\n"
+            + f"Cookie: {cookie_pair}\r\n".encode("ascii")
+            + f"Content-Length: {len(bad_meal)}\r\n\r\n".encode("ascii")
+            + bad_meal
+        )
+        self.assertIn("403", csrf_head)
+
+        # 3) Non-numeric or NaN calories returns 400 Bad Request instead of 500
+        nan_meal = json.dumps({"name": "テスト", "calories": "not-a-number"}).encode("utf-8")
+        val_head, _ = self._dispatch(
+            b"POST /api/meals HTTP/1.1\r\n"
+            b"Host: calsnap.example.com\r\n"
+            b"Origin: https://calsnap.example.com\r\n"
+            b"Content-Type: application/json\r\n"
+            + f"Cookie: {cookie_pair}\r\n".encode("ascii")
+            + f"Content-Length: {len(nan_meal)}\r\n\r\n".encode("ascii")
+            + nan_meal
+        )
+        self.assertIn("400", val_head)
 
 
 if __name__ == "__main__":

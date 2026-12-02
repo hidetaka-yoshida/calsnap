@@ -4,6 +4,7 @@ import datetime
 import hashlib
 import hmac
 import json
+import math
 import mimetypes
 import os
 import secrets
@@ -633,12 +634,60 @@ class CalSnapHandler(BaseHTTPRequestHandler):
         enriched["pfc_presets"] = PFC_PRESETS
         return enriched
 
+    def _send_security_headers(self, include_csp: bool = False) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        self.send_header("Permissions-Policy", "geolocation=(), microphone=()")
+        if include_csp:
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; "
+                "script-src 'self' https://accounts.google.com; "
+                "style-src 'self' 'unsafe-inline' https://accounts.google.com; "
+                "img-src 'self' data: https://*.googleusercontent.com; "
+                "connect-src 'self' https://accounts.google.com; "
+                "frame-src https://accounts.google.com; "
+                "frame-ancestors 'none'; "
+                "base-uri 'self'; "
+                "form-action 'self'",
+            )
+
+    def _verify_same_origin(self) -> bool:
+        origin = self.headers.get("Origin")
+        if origin is None:
+            return True
+        origin_clean = origin.strip()
+        if not origin_clean or origin_clean.lower() == "null":
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid request origin"})
+            return False
+        parsed_origin = urllib.parse.urlparse(origin_clean)
+        expected_host = (
+            self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or ""
+        ).split(",")[0].strip().lower()
+        if not expected_host or parsed_origin.netloc.lower() != expected_host:
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cross-origin request rejected"})
+            return False
+        return True
+
+    def _parse_finite_float(self, val: Any, default: float) -> Optional[float]:
+        if val is None or isinstance(val, bool):
+            return default if val is None else None
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(num):
+            return None
+        return num
+
     def _send_json(self, status: int, data: Any, extra_headers: Optional[Dict[str, str]] = None) -> None:
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self._send_security_headers(include_csp=False)
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
@@ -681,6 +730,7 @@ class CalSnapHandler(BaseHTTPRequestHandler):
             else ctype,
         )
         self.send_header("Content-Length", str(len(data)))
+        self._send_security_headers(include_csp=ctype == "text/html")
         self.end_headers()
         self.wfile.write(data)
 
@@ -753,6 +803,7 @@ class CalSnapHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "private, max-age=86400")
+            self._send_security_headers(include_csp=False)
             self.end_headers()
             self.wfile.write(data)
             return
@@ -769,6 +820,8 @@ class CalSnapHandler(BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:
+        if not self._verify_same_origin():
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         body = self._read_json_body()
@@ -883,6 +936,14 @@ class CalSnapHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/meals":
+            cal_f = self._parse_finite_float(body.get("calories", 0), 0.0)
+            p_f = self._parse_finite_float(body.get("protein", 0), 0.0)
+            f_f = self._parse_finite_float(body.get("fat", 0), 0.0)
+            c_f = self._parse_finite_float(body.get("carbs", 0), 0.0)
+            if None in (cal_f, p_f, f_f, c_f):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "カロリー・PFCの数値が不正です"})
+                return
+
             eaten_at = str(body.get("eaten_at", "")).strip()
             if not eaten_at:
                 eaten_at = now_jst_naive().isoformat(timespec="minutes")
@@ -890,10 +951,10 @@ class CalSnapHandler(BaseHTTPRequestHandler):
                 "name": str(body.get("name", "")).strip() or "食事",
                 "eaten_at": eaten_at,
                 "meal_type": str(body.get("meal_type", "昼食")),
-                "calories": max(0, int(round(float(body.get("calories", 0))))),
-                "protein": max(0.0, round(float(body.get("protein", 0)), 1)),
-                "fat": max(0.0, round(float(body.get("fat", 0)), 1)),
-                "carbs": max(0.0, round(float(body.get("carbs", 0)), 1)),
+                "calories": max(0, int(round(cal_f))),
+                "protein": max(0.0, round(p_f, 1)),
+                "fat": max(0.0, round(f_f, 1)),
+                "carbs": max(0.0, round(c_f, 1)),
                 "source": str(body.get("source", "dictionary")),
                 "memo": str(body.get("memo", "")),
             }
@@ -905,6 +966,8 @@ class CalSnapHandler(BaseHTTPRequestHandler):
         self.send_error(HTTPStatus.NOT_FOUND)
 
     def do_PUT(self) -> None:
+        if not self._verify_same_origin():
+            return
         user = self._require_user()
         if not user:
             return
@@ -915,8 +978,13 @@ class CalSnapHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/settings":
-            bmr = max(500, min(5000, int(round(float(body.get("bmr", 1500))))))
-            target_calories = max(500, min(6000, int(round(float(body.get("target_calories", 1800))))))
+            bmr_f = self._parse_finite_float(body.get("bmr", 1500), 1500.0)
+            target_f = self._parse_finite_float(body.get("target_calories", 1800), 1800.0)
+            if bmr_f is None or target_f is None:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "BMRまたは目標カロリーの数値が不正です"})
+                return
+            bmr = max(500, min(5000, int(round(bmr_f))))
+            target_calories = max(500, min(6000, int(round(target_f))))
             use_ai = bool(body.get("use_ai", False))
             pfc_keys = ("pfc_preset", "p_min", "p_max", "f_min", "f_max", "c_min", "c_max")
             pfc_payload = {k: body[k] for k in pfc_keys if k in body} or None
@@ -931,6 +999,10 @@ class CalSnapHandler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/api/meals/"):
+            for num_key in ("calories", "protein", "fat", "carbs"):
+                if num_key in body and self._parse_finite_float(body[num_key], 0.0) is None:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "カロリー・PFCの数値が不正です"})
+                    return
             meal_id = path[len("/api/meals/"):]
             updated = self.storage.update_meal(meal_id, body, user_id=user["uid"])
             if updated is None:
@@ -942,6 +1014,8 @@ class CalSnapHandler(BaseHTTPRequestHandler):
         self.send_error(HTTPStatus.NOT_FOUND)
 
     def do_DELETE(self) -> None:
+        if not self._verify_same_origin():
+            return
         user = self._require_user()
         if not user:
             return

@@ -1,5 +1,6 @@
 import base64
 import datetime
+import math
 import os
 import sqlite3
 import uuid
@@ -77,7 +78,10 @@ def normalize_pfc_guidelines(
 
     def _clamp(val: Any, default_val: int) -> int:
         try:
-            return max(5, min(85, int(round(float(val)))))
+            num = float(val)
+            if not math.isfinite(num):
+                return default_val
+            return max(5, min(85, int(round(num))))
         except (TypeError, ValueError):
             return default_val
 
