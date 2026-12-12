@@ -1154,4 +1154,96 @@ input:focus, select:focus {
 .install-banner-body strong {
   font-size: 0.86rem;
 }
+
+/* Meal Suggestion Modal */
+.suggest-context-chip {
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: #f8fafc;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.suggest-result-box {
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}
+
+.suggest-result-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.suggest-summary-meta {
+  display: inline-block;
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: #3730a3;
+  background: #eef2ff;
+  border: 1px solid #c7d2fe;
+  border-radius: 999px;
+  padding: 3px 10px;
+}
+
+.suggest-summary-text {
+  margin: 8px 0 10px;
+  font-size: 0.84rem;
+  color: var(--text);
+}
+
+.suggest-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.suggest-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: #fcfdff;
+}
+
+.suggest-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.suggest-card-title {
+  font-weight: 700;
+  font-size: 0.94rem;
+  color: var(--text);
+}
+
+.suggest-card-kcal {
+  font-weight: 700;
+  font-size: 0.88rem;
+  color: #4f46e5;
+  white-space: nowrap;
+}
+
+.suggest-card-pfc {
+  font-size: 0.76rem;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+.suggest-card-reason {
+  font-size: 0.8rem;
+  color: #334155;
+  margin-top: 5px;
+  line-height: 1.4;
+}
+
+.suggest-card-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 6px;
+}
 .mt-12 { margin-top: 12px; }

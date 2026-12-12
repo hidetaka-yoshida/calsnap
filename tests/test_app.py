@@ -175,6 +175,103 @@ class EstimatorTests(unittest.TestCase):
         self.assertEqual(res["calories"], 290)
         self.assertAlmostEqual(res["protein"], 7.0)
 
+    def test_suggest_meals_uses_separate_suggest_model(self):
+        captured = {}
+
+        class FakeSuggestResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                payload = {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            {
+                                                "summary": "タンパク質を補う低脂質な夕食3案です。",
+                                                "suggestions": [
+                                                    {
+                                                        "name": "鶏むね肉とブロッコリーの塩麹蒸し＋ご飯",
+                                                        "calories": 540,
+                                                        "protein": 38.0,
+                                                        "fat": 9.0,
+                                                        "carbs": 68.0,
+                                                        "reason": "直近の揚げ物と被らない蒸し料理で高タンパク。",
+                                                    },
+                                                    {
+                                                        "name": "鮭のホイル焼き定食",
+                                                        "calories": 580,
+                                                        "protein": 32.0,
+                                                        "fat": 14.0,
+                                                        "carbs": 74.0,
+                                                        "reason": "魚中心で脂質を抑えつつバランス良好。",
+                                                    },
+                                                    {
+                                                        "name": "豆腐と豚しゃぶの温サラダ定食",
+                                                        "calories": 520,
+                                                        "protein": 30.0,
+                                                        "fat": 13.0,
+                                                        "carbs": 64.0,
+                                                        "reason": "さっぱりポン酢味で野菜も摂れます。",
+                                                    },
+                                                ],
+                                            }
+                                        )
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+                return json.dumps(payload).encode("utf-8")
+
+        def fake_urlopen(req, timeout=25):
+            captured["url"] = req.full_url
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            return FakeSuggestResp()
+
+        ctx = {
+            "meal_type": "夕食",
+            "bmr": 1500,
+            "target_calories": 1800,
+            "today_calories": 1100,
+            "remaining_calories": 700,
+            "target_meal_calories": 700,
+            "pfc_guidelines": {"p_min": 13, "p_max": 20, "f_min": 20, "f_max": 30, "c_min": 50, "c_max": 65},
+            "pfc_ratios": {"p": 12.0, "f": 35.0, "c": 53.0},
+            "pfc_comment": "脂質がやや高め",
+            "recent_meals": [
+                {"date": "2026-12-10", "meal_type": "夕食", "name": "唐揚げ定食", "calories": 850},
+                {"date": "2026-12-12", "meal_type": "昼食", "name": "醤油ラーメン", "calories": 480},
+            ],
+        }
+
+        with mock.patch.dict(
+            "os.environ",
+            {"VERTEX_AI_MODEL": "gemini-3.1-flash-lite", "VERTEX_AI_SUGGEST_MODEL": "gemini-3-flash-preview"},
+        ), mock.patch.object(
+            estimator, "_get_gcp_access_token_and_project", return_value=("fake-iam-token", "proj-test")
+        ), mock.patch.object(urllib.request, "urlopen", side_effect=fake_urlopen):
+            res = estimator.suggest_meals_with_vertex_ai(
+                context=ctx,
+                request_text="鶏むね肉を使いたい",
+                image_data_url="data:image/jpeg;base64,ZmFrZQ==",
+            )
+
+        self.assertIsNotNone(res)
+        self.assertEqual(res["model"], "gemini-3-flash-preview")
+        self.assertIn("models/gemini-3-flash-preview:generateContent", captured["url"])
+        self.assertEqual(len(res["suggestions"]), 3)
+        prompt_sent = captured["body"]["contents"][0]["parts"][0]["text"]
+        self.assertIn("唐揚げ定食", prompt_sent)
+        self.assertIn("鶏むね肉を使いたい", prompt_sent)
+
 
 class JudgmentAndStorageTests(unittest.TestCase):
     def setUp(self):
@@ -616,6 +713,78 @@ class HttpServerIntegrationTests(unittest.TestCase):
             + nan_meal
         )
         self.assertIn("400", val_head)
+
+    def test_suggest_meals_context_3days_and_endpoint(self):
+        # Record meals across 4 days (only latest 3 days should be in context)
+        self.storage.create_meal({
+            "name": "4日前のカツ丼",
+            "eaten_at": "2026-12-09T12:00",
+            "meal_type": "昼食",
+            "calories": 890,
+            "protein": 28.0,
+            "fat": 36.0,
+            "carbs": 108.0,
+            "source": "dictionary",
+            "memo": "",
+        })
+        self.storage.create_meal({
+            "name": "一昨日のサバ塩焼き",
+            "eaten_at": "2026-12-10T19:00",
+            "meal_type": "夕食",
+            "calories": 600,
+            "protein": 25.0,
+            "fat": 20.0,
+            "carbs": 75.0,
+            "source": "dictionary",
+            "memo": "",
+        })
+        self.storage.create_meal({
+            "name": "今日のトースト",
+            "eaten_at": "2026-12-12T08:00",
+            "meal_type": "朝食",
+            "calories": 400,
+            "protein": 12.0,
+            "fat": 14.0,
+            "carbs": 55.0,
+            "source": "dictionary",
+            "memo": "",
+        })
+
+        # Unrecorded: 昼食 and 夕食 (2 slots left out of 1800 - 400 = 1400 -> 700 kcal each)
+        ctx = server.compute_meal_suggestion_context(self.storage, "2026-12-12", meal_type="昼食")
+        self.assertEqual(ctx["remaining_calories"], 1400)
+        self.assertEqual(ctx["target_meal_calories"], 700)
+        recent_names = [m["name"] for m in ctx["recent_meals"]]
+        self.assertIn("一昨日のサバ塩焼き", recent_names)
+        self.assertIn("今日のトースト", recent_names)
+        self.assertNotIn("4日前のカツ丼", recent_names)
+
+        # Login and test /api/suggest-meals returns 503 when Vertex AI is unavailable
+        login_body = json.dumps({"passcode": "9876"}).encode("utf-8")
+        head, _ = self._dispatch(
+            b"POST /api/auth/login HTTP/1.1\r\n"
+            b"Host: localhost\r\n"
+            b"Content-Type: application/json\r\n"
+            + f"Content-Length: {len(login_body)}\r\n\r\n".encode("ascii")
+            + login_body
+        )
+        cookie_pair = ""
+        for line in head.split("\r\n"):
+            if line.lower().startswith("set-cookie:"):
+                cookie_pair = line.split(":", 1)[1].strip().split(";", 1)[0]
+                break
+
+        suggest_req = json.dumps({"date": "2026-12-12", "meal_type": "夕食", "query": "和食"}).encode("utf-8")
+        with mock.patch.object(server, "suggest_meals_with_vertex_ai", return_value=None):
+            s_head, _ = self._dispatch(
+                b"POST /api/suggest-meals HTTP/1.1\r\n"
+                b"Host: localhost\r\n"
+                b"Content-Type: application/json\r\n"
+                + f"Cookie: {cookie_pair}\r\n".encode("ascii")
+                + f"Content-Length: {len(suggest_req)}\r\n\r\n".encode("ascii")
+                + suggest_req
+            )
+        self.assertIn("503", s_head)
 
 
 if __name__ == "__main__":

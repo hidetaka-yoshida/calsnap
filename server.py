@@ -24,6 +24,8 @@ from estimator import (
     estimate_from_text,
     estimate_with_vertex_ai,
     is_vertex_ai_configured,
+    resolve_suggest_model_and_location,
+    suggest_meals_with_vertex_ai,
 )
 from storage import (
     JST,
@@ -508,6 +510,92 @@ def compute_summary(
     }
 
 
+def _auto_detect_next_meal_type(meal_groups: List[Dict[str, Any]]) -> str:
+    counts = {g["meal_type"]: int(g.get("count", 0)) for g in meal_groups}
+    hour = now_jst_naive().hour
+    if hour < 10 and counts.get("朝食", 0) == 0:
+        return "朝食"
+    if hour < 15 and counts.get("昼食", 0) == 0:
+        return "昼食"
+    if 14 <= hour < 17 and counts.get("昼食", 0) > 0 and counts.get("間食", 0) == 0:
+        return "間食"
+    if counts.get("夕食", 0) == 0:
+        return "夕食"
+    if counts.get("昼食", 0) == 0:
+        return "昼食"
+    if counts.get("朝食", 0) == 0:
+        return "朝食"
+    return "間食"
+
+
+def compute_meal_suggestion_context(
+    storage: StorageBackend,
+    date_str: str,
+    meal_type: str = "auto",
+    user_id: str = "default",
+) -> Dict[str, Any]:
+    """Gather today's calorie/PFC progress, remaining meal slot allocation, and past 3 days' meals."""
+    try:
+        ref_date = datetime.date.fromisoformat(date_str)
+    except ValueError:
+        ref_date = today_jst()
+
+    day_summary = compute_summary(storage, "day", ref_date.isoformat(), user_id=user_id)
+    meal_groups = day_summary["meal_groups"]
+
+    target_mt = meal_type.strip()
+    if target_mt not in MEAL_TYPE_ORDER:
+        target_mt = _auto_detect_next_meal_type(meal_groups)
+
+    bmr = int(day_summary["bmr"])
+    effective_target = max(int(day_summary["target_calories"]), bmr)
+    today_cal = int(day_summary["total_calories"])
+    remaining_cal = max(0, effective_target - today_cal)
+
+    counts = {g["meal_type"]: int(g.get("count", 0)) for g in meal_groups}
+    if target_mt == "間食":
+        target_meal_cal = min(remaining_cal, 250) if remaining_cal > 0 else 150
+    else:
+        unrecorded_main = sum(1 for mt in ("朝食", "昼食", "夕食") if counts.get(mt, 0) == 0)
+        if counts.get(target_mt, 0) > 0:
+            # Target slot already has entries; treat remaining slots + 1
+            remaining_slots = max(1, unrecorded_main + 1)
+        else:
+            remaining_slots = max(1, unrecorded_main)
+        target_meal_cal = round(remaining_cal / remaining_slots) if remaining_cal > 0 else 350
+
+    start_3d = ref_date - datetime.timedelta(days=2)
+    meals_3d = storage.list_meals(
+        f"{start_3d.isoformat()}T00:00:00",
+        f"{ref_date.isoformat()}T23:59:59",
+        user_id=user_id,
+    )
+    recent_meals = [
+        {
+            "date": str(m.get("eaten_at", ""))[:10],
+            "meal_type": str(m.get("meal_type", "")),
+            "name": str(m.get("name", "")),
+            "calories": int(m.get("calories", 0)),
+        }
+        for m in meals_3d
+    ]
+
+    pfc_j = day_summary["pfc_judgment"]
+    return {
+        "date": ref_date.isoformat(),
+        "meal_type": target_mt,
+        "bmr": bmr,
+        "target_calories": effective_target,
+        "today_calories": today_cal,
+        "remaining_calories": remaining_cal,
+        "target_meal_calories": target_meal_cal,
+        "pfc_guidelines": day_summary["pfc_guidelines"],
+        "pfc_ratios": pfc_j.get("ratios", {"p": 0.0, "f": 0.0, "c": 0.0}),
+        "pfc_comment": pfc_j.get("comment", ""),
+        "recent_meals": recent_meals,
+    }
+
+
 def _sign_session(payload: Dict[str, Any], secret: str) -> str:
     raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     b64 = base64.urlsafe_b64encode(raw).decode("ascii")
@@ -629,8 +717,10 @@ class CalSnapHandler(BaseHTTPRequestHandler):
 
     def _enrich_settings(self, raw_settings: Dict[str, Any]) -> Dict[str, Any]:
         enriched = dict(raw_settings)
+        suggest_mdl, _ = resolve_suggest_model_and_location()
         enriched["vertex_ai_available"] = is_vertex_ai_configured()
         enriched["ai_model"] = os.environ.get("VERTEX_AI_MODEL", DEFAULT_VERTEX_MODEL).strip() or DEFAULT_VERTEX_MODEL
+        enriched["suggest_model"] = suggest_mdl
         enriched["pfc_presets"] = PFC_PRESETS
         return enriched
 
@@ -933,6 +1023,49 @@ class CalSnapHandler(BaseHTTPRequestHandler):
                 res["note"] = f"{res.get('note', '')}（※Vertex AI未接続のためローカル概算へ切り替えました）"
 
             self._send_json(HTTPStatus.OK, res)
+            return
+
+        if path == "/api/suggest-meals":
+            date_str = str(body.get("date", "")).strip() or today_jst().isoformat()
+            meal_type = str(body.get("meal_type", "auto")).strip()
+            request_text = str(body.get("query", "")).strip()
+            image_data_url = str(body.get("image_data_url", ""))
+
+            ctx = compute_meal_suggestion_context(
+                self.storage,
+                date_str=date_str,
+                meal_type=meal_type,
+                user_id=user["uid"],
+            )
+            ai_res = suggest_meals_with_vertex_ai(
+                context=ctx,
+                request_text=request_text,
+                image_data_url=image_data_url,
+            )
+            if ai_res is None:
+                self._send_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {
+                        "error": (
+                            "Vertex AIによる献立提案を実行できませんでした。"
+                            "GCP認証・Vertex AI API有効化・権限（roles/aiplatform.user）を確認してください。"
+                        )
+                    },
+                )
+                return
+
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "date": ctx["date"],
+                    "meal_type": ctx["meal_type"],
+                    "target_meal_calories": ctx["target_meal_calories"],
+                    "remaining_calories": ctx["remaining_calories"],
+                    "model": ai_res["model"],
+                    "summary": ai_res["summary"],
+                    "suggestions": ai_res["suggestions"],
+                },
+            )
             return
 
         if path == "/api/meals":

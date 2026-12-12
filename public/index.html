@@ -42,6 +42,7 @@
       <div class="header-actions">
         <span id="userBadge" class="badge badge-user hidden"></span>
         <span id="modeBadge" class="badge badge-cost">運用コスト: 0円（ローカル推定）</span>
+        <button id="openSuggestBtn" class="btn btn-ai">🍳 献立を提案</button>
         <button id="openSettingsBtn" class="btn btn-outline">⚙️ 設定</button>
         <button id="logoutBtn" class="btn btn-outline hidden">ログアウト</button>
       </div>
@@ -469,6 +470,70 @@
           <button type="submit" class="btn btn-primary">設定を保存</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Meal Suggestion Modal -->
+  <div id="suggestModal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-content">
+      <div class="modal-header">
+        <h2>🍳 次の献立を提案（AI）</h2>
+        <button type="button" id="closeSuggestBtn" class="btn-icon">✕</button>
+      </div>
+      <p class="muted-text">
+        今日のカロリー・PFC進捗と直近3日間の食事履歴（重複回避）を踏まえ、次の一食を3案提案します。
+      </p>
+      <form id="suggestForm" class="mt-8">
+        <div class="nutrition-grid">
+          <div class="field-col">
+            <label class="field-label" for="suggestMealType">提案する食事区分</label>
+            <select id="suggestMealType">
+              <option value="朝食">朝食</option>
+              <option value="昼食">昼食</option>
+              <option value="夕食" selected>夕食</option>
+              <option value="間食">間食</option>
+            </select>
+          </div>
+          <div class="field-col">
+            <label class="field-label">参考にする直近データ</label>
+            <div id="suggestContextHint" class="suggest-context-chip">今日の進捗＋直近3日間の履歴</div>
+          </div>
+        </div>
+
+        <div class="field-col mt-8">
+          <label class="field-label" for="suggestQuery">献立の要望・気分（自由記入）</label>
+          <input id="suggestQuery" type="text" placeholder="例: 冷蔵庫の鶏むね肉とキャベツを使いたい、コンビニで買えるもの..." />
+        </div>
+
+        <div class="field-col mt-8">
+          <label class="field-label">食材や冷蔵庫の写真（任意）</label>
+          <input id="suggestCameraInput" type="file" accept="image/*" capture="environment" class="hidden-file" />
+          <input id="suggestPhotoInput" type="file" accept="image/*" class="hidden-file" />
+          <div class="camera-actions">
+            <button type="button" id="suggestCameraBtn" class="btn btn-outline btn-sm">📷 食材を撮影</button>
+            <button type="button" id="suggestAlbumBtn" class="btn btn-outline btn-sm">🖼️ 画像を選択</button>
+          </div>
+          <div id="suggestPhotoPreviewWrap" class="photo-preview-wrap hidden mt-8">
+            <img id="suggestPhotoPreview" alt="食材プレビュー" />
+            <button type="button" id="clearSuggestPhotoBtn" class="btn-clear-photo">✕</button>
+          </div>
+        </div>
+
+        <button type="submit" id="runSuggestBtn" class="btn btn-ai btn-block mt-12">✨ 献立を3案提案する</button>
+      </form>
+
+      <div id="suggestError" class="warning-text hidden mt-12"></div>
+
+      <div id="suggestResultBox" class="suggest-result-box hidden mt-12">
+        <div class="suggest-result-top">
+          <div id="suggestSummaryMeta" class="suggest-summary-meta"></div>
+          <button type="button" id="shareAllSuggestBtn" class="btn btn-sm btn-outline">📤 3案を共有</button>
+        </div>
+        <p id="suggestSummaryText" class="suggest-summary-text"></p>
+        <div id="suggestList" class="suggest-list"></div>
+        <div id="suggestModelBadge" class="muted-text mt-8"></div>
+      </div>
     </div>
   </div>
 

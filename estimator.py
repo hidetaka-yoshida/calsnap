@@ -454,42 +454,7 @@ def _normalize_ai_parsed(parsed: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
-def estimate_with_vertex_ai(
-    query: str = "",
-    image_data_url: str = "",
-    portion: str = "normal",
-    project_id: Optional[str] = None,
-    location: Optional[str] = None,
-    model: Optional[str] = None,
-) -> Optional[Dict[str, Any]]:
-    """
-    Low-cost AI estimation via Vertex AI (IAM / Cloud Run Service Account authentication).
-    Uses gemini-3.1-flash-lite on the global endpoint by default without requiring API keys.
-    """
-    token, detected_project = _get_gcp_access_token_and_project()
-    if not token:
-        print("[VertexAI] Could not obtain GCP access token.", file=sys.stderr)
-        return None
-
-    proj = (project_id or _env_project_id() or detected_project or "").strip()
-    if not proj:
-        print("[VertexAI] GCP project ID is not configured.", file=sys.stderr)
-        return None
-
-    loc = (location or os.environ.get("VERTEX_AI_LOCATION", DEFAULT_VERTEX_LOCATION)).strip() or DEFAULT_VERTEX_LOCATION
-    mdl = (model or os.environ.get("VERTEX_AI_MODEL", DEFAULT_VERTEX_MODEL)).strip() or DEFAULT_VERTEX_MODEL
-
-    portion_jp = {"small": "少なめ", "normal": "普通盛り", "large": "大盛り"}.get(portion, "普通盛り")
-    prompt_text = (
-        "あなたは栄養管理アシスタントです。提供された食事の名前または写真から、"
-        f"料理名と1食分の合計栄養価（量: {portion_jp}）を単一のJSONオブジェクトのみで返してください（配列にはしないでください）。"
-        "複数品目が写っている場合はすべて合算してください。"
-        "キーは必ず matched_name (文字列), calories (整数kcal), protein (小数g), fat (小数g), carbs (小数g), note (短い日本語説明) にしてください。"
-    )
-    if query:
-        prompt_text += f"\n補足・メニュー名: {query}"
-
-    parts: List[Dict[str, Any]] = [{"text": prompt_text}]
+def _append_image_part(parts: List[Dict[str, Any]], image_data_url: str) -> None:
     if image_data_url and "," in image_data_url:
         header, b64 = image_data_url.split(",", 1)
         mime = "image/jpeg"
@@ -499,24 +464,38 @@ def estimate_with_vertex_ai(
             mime = "image/webp"
         parts.append({"inlineData": {"mimeType": mime, "data": b64}})
 
+
+def _call_vertex_ai_json(
+    parts: List[Dict[str, Any]],
+    response_schema: Dict[str, Any],
+    project_id: Optional[str] = None,
+    location: Optional[str] = None,
+    model: Optional[str] = None,
+    temperature: float = 0.2,
+    max_output_tokens: int = 1024,
+    timeout: int = 20,
+) -> Tuple[Optional[Any], str]:
+    """Call Vertex AI generateContent and return (parsed_json, model_id)."""
+    token, detected_project = _get_gcp_access_token_and_project()
+    if not token:
+        print("[VertexAI] Could not obtain GCP access token.", file=sys.stderr)
+        return None, ""
+
+    proj = (project_id or _env_project_id() or detected_project or "").strip()
+    if not proj:
+        print("[VertexAI] GCP project ID is not configured.", file=sys.stderr)
+        return None, ""
+
+    loc = (location or os.environ.get("VERTEX_AI_LOCATION", DEFAULT_VERTEX_LOCATION)).strip() or DEFAULT_VERTEX_LOCATION
+    mdl = (model or os.environ.get("VERTEX_AI_MODEL", DEFAULT_VERTEX_MODEL)).strip() or DEFAULT_VERTEX_MODEL
+
     payload = {
         "contents": [{"role": "user", "parts": parts}],
         "generationConfig": {
-            "temperature": 0.2,
-            "maxOutputTokens": 1024,
+            "temperature": temperature,
+            "maxOutputTokens": max_output_tokens,
             "responseMimeType": "application/json",
-            "responseSchema": {
-                "type": "OBJECT",
-                "properties": {
-                    "matched_name": {"type": "STRING"},
-                    "calories": {"type": "INTEGER"},
-                    "protein": {"type": "NUMBER"},
-                    "fat": {"type": "NUMBER"},
-                    "carbs": {"type": "NUMBER"},
-                    "note": {"type": "STRING"},
-                },
-                "required": ["matched_name", "calories", "protein", "fat", "carbs", "note"],
-            },
+            "responseSchema": response_schema,
         },
     }
 
@@ -536,14 +515,88 @@ def estimate_with_vertex_ai(
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = json.loads(resp.read().decode("utf-8"))
         text = _extract_json_text(body)
-        parsed_raw = json.loads(text)
-        parsed = _normalize_ai_parsed(parsed_raw)
-        if parsed is None:
-            print(f"[VertexAI] Unexpected JSON structure: {type(parsed_raw).__name__}", file=sys.stderr)
-            return None
+        return json.loads(text), mdl
+    except urllib.error.HTTPError as err:
+        detail = ""
+        try:
+            detail = err.read().decode("utf-8", errors="replace")[:240]
+        except Exception:
+            pass
+        print(f"[VertexAI] HTTP {err.code} from {mdl} ({loc}): {detail}", file=sys.stderr)
+        return None, mdl
+    except (
+        urllib.error.URLError,
+        KeyError,
+        IndexError,
+        TypeError,
+        AttributeError,
+        ValueError,
+        json.JSONDecodeError,
+    ) as err:
+        print(f"[VertexAI] Failed to parse response: {err}", file=sys.stderr)
+        return None, mdl
+
+
+def estimate_with_vertex_ai(
+    query: str = "",
+    image_data_url: str = "",
+    portion: str = "normal",
+    project_id: Optional[str] = None,
+    location: Optional[str] = None,
+    model: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Low-cost AI estimation via Vertex AI (IAM / Cloud Run Service Account authentication).
+    Uses gemini-3.1-flash-lite on the global endpoint by default without requiring API keys.
+    """
+    portion_jp = {"small": "少なめ", "normal": "普通盛り", "large": "大盛り"}.get(portion, "普通盛り")
+    prompt_text = (
+        "あなたは栄養管理アシスタントです。提供された食事の名前または写真から、"
+        f"料理名と1食分の合計栄養価（量: {portion_jp}）を単一のJSONオブジェクトのみで返してください（配列にはしないでください）。"
+        "複数品目が写っている場合はすべて合算してください。"
+        "キーは必ず matched_name (文字列), calories (整数kcal), protein (小数g), fat (小数g), carbs (小数g), note (短い日本語説明) にしてください。"
+    )
+    if query:
+        prompt_text += f"\n補足・メニュー名: {query}"
+
+    parts: List[Dict[str, Any]] = [{"text": prompt_text}]
+    _append_image_part(parts, image_data_url)
+
+    schema = {
+        "type": "OBJECT",
+        "properties": {
+            "matched_name": {"type": "STRING"},
+            "calories": {"type": "INTEGER"},
+            "protein": {"type": "NUMBER"},
+            "fat": {"type": "NUMBER"},
+            "carbs": {"type": "NUMBER"},
+            "note": {"type": "STRING"},
+        },
+        "required": ["matched_name", "calories", "protein", "fat", "carbs", "note"],
+    }
+
+    parsed_raw, mdl = _call_vertex_ai_json(
+        parts=parts,
+        response_schema=schema,
+        project_id=project_id,
+        location=location,
+        model=model,
+        temperature=0.2,
+        max_output_tokens=1024,
+        timeout=20,
+    )
+    if parsed_raw is None:
+        return None
+
+    parsed = _normalize_ai_parsed(parsed_raw)
+    if parsed is None:
+        print(f"[VertexAI] Unexpected JSON structure: {type(parsed_raw).__name__}", file=sys.stderr)
+        return None
+
+    try:
         return {
             "matched_name": str(parsed.get("matched_name") or query or "AI識別メニュー"),
             "calories": max(0, int(round(float(parsed.get("calories", 500))))),
@@ -555,22 +608,151 @@ def estimate_with_vertex_ai(
             "note": str(parsed.get("note") or f"Vertex AI ({mdl}) によるAI概算"),
             "candidates": [],
         }
-    except urllib.error.HTTPError as err:
-        detail = ""
+    except (TypeError, ValueError) as err:
+        print(f"[VertexAI] Invalid numeric field: {err}", file=sys.stderr)
+        return None
+
+
+def resolve_suggest_model_and_location() -> Tuple[str, str]:
+    mdl = (
+        os.environ.get("VERTEX_AI_SUGGEST_MODEL", "").strip()
+        or os.environ.get("VERTEX_AI_MODEL", "").strip()
+        or DEFAULT_VERTEX_MODEL
+    )
+    loc = (
+        os.environ.get("VERTEX_AI_SUGGEST_LOCATION", "").strip()
+        or os.environ.get("VERTEX_AI_LOCATION", "").strip()
+        or DEFAULT_VERTEX_LOCATION
+    )
+    return mdl, loc
+
+
+def suggest_meals_with_vertex_ai(
+    context: Dict[str, Any],
+    request_text: str = "",
+    image_data_url: str = "",
+    project_id: Optional[str] = None,
+    location: Optional[str] = None,
+    model: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Suggest 3 balanced meal options for the next meal using Vertex AI,
+    considering today's calorie/PFC progress, past 3 days' meals, user request, and optional ingredient photo.
+    """
+    default_mdl, default_loc = resolve_suggest_model_and_location()
+    mdl = (model or default_mdl).strip() or DEFAULT_VERTEX_MODEL
+    loc = (location or default_loc).strip() or DEFAULT_VERTEX_LOCATION
+
+    meal_type = str(context.get("meal_type", "夕食"))
+    target_meal_cal = int(context.get("target_meal_calories", 600))
+    remaining_cal = int(context.get("remaining_calories", 600))
+    today_cal = int(context.get("today_calories", 0))
+    target_day_cal = int(context.get("target_calories", 1800))
+    bmr = int(context.get("bmr", 1500))
+
+    pfc_g = context.get("pfc_guidelines") or {}
+    pfc_r = context.get("pfc_ratios") or {}
+    pfc_comment = str(context.get("pfc_comment") or "")
+    recent_meals = context.get("recent_meals") or []
+
+    history_lines = []
+    for rm in recent_meals[-25:]:
+        d_str = str(rm.get("date", ""))
+        mt_str = str(rm.get("meal_type", ""))
+        nm_str = str(rm.get("name", ""))
+        cal_val = rm.get("calories", 0)
+        history_lines.append(f"- {d_str} [{mt_str}] {nm_str} ({cal_val} kcal)")
+    history_block = "\n".join(history_lines) if history_lines else "- （直近3日間の記録なし）"
+
+    prompt_text = (
+        "あなたは家庭向け・日常使いの優秀な管理栄養士アシスタントです。\n"
+        f"ユーザーの「次の{meal_type}」として、1日のカロリーとPFCバランスを整える献立をちょうど3案提案してください。\n\n"
+        "【今日の進捗・目標】\n"
+        f"- 対象区分: {meal_type}\n"
+        f"- 基礎代謝量(BMR): {bmr} kcal / 1日目標: {target_day_cal} kcal\n"
+        f"- 本日これまでの摂取: {today_cal} kcal（1日の残り目安: {remaining_cal} kcal）\n"
+        f"- 今回の{meal_type}の目標目安: 約 {target_meal_cal} kcal\n"
+        f"- 現在のPFC比率: P {pfc_r.get('p', 0)}% / F {pfc_r.get('f', 0)}% / C {pfc_r.get('c', 0)}%\n"
+        f"- PFCガイドライン目標: P {pfc_g.get('p_min', 13)}〜{pfc_g.get('p_max', 20)}% / "
+        f"F {pfc_g.get('f_min', 20)}〜{pfc_g.get('f_max', 30)}% / "
+        f"C {pfc_g.get('c_min', 50)}〜{pfc_g.get('c_max', 65)}%\n"
+        f"- PFC診断状況: {pfc_comment}\n\n"
+        "【当日を含む直近3日間の食事履歴（内容・主菜・味付けが被らないようにすること）】\n"
+        f"{history_block}\n\n"
+        "【制約・ルール】\n"
+        "1. 3案はそれぞれ主菜や味付け（和/洋/中など）にバリエーションを持たせ、直近3日間の料理と重複しないようにする。\n"
+        "2. 足りない栄養素（例: P不足なら高タンパク、F過多なら低脂質）を補う献立にする。\n"
+        "3. 写真が添付されている場合は写っている食材を優先活用する。\n"
+        "4. 各案は日常で無理なく用意・調理できる現実的なメニューにする。\n"
+        "5. JSONのみで返し、summary（今回の提案全体のポイント1〜2文）と suggestions（ちょうど3件の配列）を含める。\n"
+    )
+    if request_text.strip():
+        prompt_text += f"\n【ユーザーからの要望】\n{request_text.strip()}\n"
+
+    parts: List[Dict[str, Any]] = [{"text": prompt_text}]
+    _append_image_part(parts, image_data_url)
+
+    schema = {
+        "type": "OBJECT",
+        "properties": {
+            "summary": {"type": "STRING"},
+            "suggestions": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "name": {"type": "STRING"},
+                        "calories": {"type": "INTEGER"},
+                        "protein": {"type": "NUMBER"},
+                        "fat": {"type": "NUMBER"},
+                        "carbs": {"type": "NUMBER"},
+                        "reason": {"type": "STRING"},
+                    },
+                    "required": ["name", "calories", "protein", "fat", "carbs", "reason"],
+                },
+            },
+        },
+        "required": ["summary", "suggestions"],
+    }
+
+    parsed_raw, used_mdl = _call_vertex_ai_json(
+        parts=parts,
+        response_schema=schema,
+        project_id=project_id,
+        location=loc,
+        model=mdl,
+        temperature=0.5,
+        max_output_tokens=1536,
+        timeout=25,
+    )
+    if not isinstance(parsed_raw, dict):
+        return None
+
+    raw_list = parsed_raw.get("suggestions")
+    if not isinstance(raw_list, list) or not raw_list:
+        return None
+
+    suggestions: List[Dict[str, Any]] = []
+    for item in raw_list[:3]:
+        if not isinstance(item, dict):
+            continue
         try:
-            detail = err.read().decode("utf-8", errors="replace")[:240]
-        except Exception:
-            pass
-        print(f"[VertexAI] HTTP {err.code} from {mdl} ({loc}): {detail}", file=sys.stderr)
+            suggestions.append({
+                "name": str(item.get("name") or "おすすめ献立").strip(),
+                "calories": max(0, int(round(float(item.get("calories", target_meal_cal))))),
+                "protein": max(0.0, round(float(item.get("protein", 20.0)), 1)),
+                "fat": max(0.0, round(float(item.get("fat", 15.0)), 1)),
+                "carbs": max(0.0, round(float(item.get("carbs", 55.0)), 1)),
+                "reason": str(item.get("reason") or "バランスと履歴を考慮して選定しました。").strip(),
+            })
+        except (TypeError, ValueError):
+            continue
+
+    if not suggestions:
         return None
-    except (
-        urllib.error.URLError,
-        KeyError,
-        IndexError,
-        TypeError,
-        AttributeError,
-        ValueError,
-        json.JSONDecodeError,
-    ) as err:
-        print(f"[VertexAI] Failed to parse response: {err}", file=sys.stderr)
-        return None
+
+    return {
+        "model": used_mdl,
+        "summary": str(parsed_raw.get("summary") or "今日の進捗と直近3日間の履歴を踏まえた3案です。").strip(),
+        "suggestions": suggestions,
+    }

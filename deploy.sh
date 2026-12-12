@@ -30,6 +30,8 @@ APP_PASSCODE="${APP_PASSCODE:-}"
 SESSION_SECRET="${SESSION_SECRET:-}"
 VERTEX_AI_LOCATION="${VERTEX_AI_LOCATION:-global}"
 VERTEX_AI_MODEL="${VERTEX_AI_MODEL:-gemini-3.1-flash-lite}"
+VERTEX_AI_SUGGEST_MODEL="${VERTEX_AI_SUGGEST_MODEL:-}"
+VERTEX_AI_SUGGEST_LOCATION="${VERTEX_AI_SUGGEST_LOCATION:-}"
 
 if [[ -z "$GCP_PROJECT_ID" ]]; then
   echo "エラー: GCP_PROJECT_ID が設定されていません。.env.gcp または環境変数で指定してください。" >&2
@@ -106,6 +108,7 @@ chmod 600 "$ENV_FILE"
 trap 'rm -f "$ENV_FILE"' EXIT
 
 export GCP_PROJECT_ID GCS_BUCKET VERTEX_AI_LOCATION VERTEX_AI_MODEL
+export VERTEX_AI_SUGGEST_MODEL VERTEX_AI_SUGGEST_LOCATION
 export SESSION_SECRET GOOGLE_CLIENT_ID ALLOWED_EMAILS APP_PASSCODE
 
 python3 - "$ENV_FILE" <<'PYEOF'
@@ -122,7 +125,14 @@ keys = [
     ("VERTEX_AI_MODEL", os.environ.get("VERTEX_AI_MODEL", "gemini-3.1-flash-lite")),
     ("GCS_BUCKET", os.environ["GCS_BUCKET"]),
 ]
-for opt_key in ("SESSION_SECRET", "GOOGLE_CLIENT_ID", "ALLOWED_EMAILS", "APP_PASSCODE"):
+for opt_key in (
+    "VERTEX_AI_SUGGEST_MODEL",
+    "VERTEX_AI_SUGGEST_LOCATION",
+    "SESSION_SECRET",
+    "GOOGLE_CLIENT_ID",
+    "ALLOWED_EMAILS",
+    "APP_PASSCODE",
+):
     val = os.environ.get(opt_key, "")
     if val:
         keys.append((opt_key, val))

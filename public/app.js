@@ -16,6 +16,9 @@
     colorProfile: null,
     lastSource: "dictionary",
     selectedPfcPreset: "standard",
+    suggestImageDataUrl: "",
+    lastSummary: null,
+    lastSuggestResult: null,
     settings: {
       bmr: 1500,
       target_calories: 1800,
@@ -446,6 +449,26 @@
       document.getElementById("installBanner").classList.add("hidden");
     });
 
+    // Meal suggestion modal
+    document.getElementById("openSuggestBtn").addEventListener("click", openSuggestModal);
+    document.getElementById("closeSuggestBtn").addEventListener("click", closeSuggestModal);
+    document.querySelector("#suggestModal .modal-backdrop").addEventListener("click", closeSuggestModal);
+    document.getElementById("suggestForm").addEventListener("submit", submitSuggestMeals);
+    const suggestCamInput = document.getElementById("suggestCameraInput");
+    const suggestPhotoInput = document.getElementById("suggestPhotoInput");
+    document.getElementById("suggestCameraBtn").addEventListener("click", () => suggestCamInput.click());
+    document.getElementById("suggestAlbumBtn").addEventListener("click", () => suggestPhotoInput.click());
+    suggestCamInput.addEventListener("change", () => {
+      const file = suggestCamInput.files && suggestCamInput.files[0];
+      if (file) handleSuggestPhotoFile(file);
+    });
+    suggestPhotoInput.addEventListener("change", () => {
+      const file = suggestPhotoInput.files && suggestPhotoInput.files[0];
+      if (file) handleSuggestPhotoFile(file);
+    });
+    document.getElementById("clearSuggestPhotoBtn").addEventListener("click", clearSuggestPhoto);
+    document.getElementById("shareAllSuggestBtn").addEventListener("click", shareAllSuggestions);
+
     document.getElementById("settingBmr").addEventListener("input", checkBmrTargetWarning);
     document.getElementById("settingTarget").addEventListener("input", checkBmrTargetWarning);
 
@@ -794,6 +817,7 @@
       const data = await api(
         `/api/summary?period=${encodeURIComponent(state.period)}&date=${encodeURIComponent(state.date)}`
       );
+      state.lastSummary = data;
       renderStatusCards(data);
       renderPeriodStats(data);
       renderChart(data);
@@ -1226,6 +1250,216 @@
       await refreshSummary();
     } catch (err) {
       showToast("設定の保存に失敗しました");
+    }
+  }
+
+  // --- Meal Suggestion (Vertex AI) ---
+  function detectDefaultSuggestMealType() {
+    const groups = state.lastSummary && state.lastSummary.period === "day" ? state.lastSummary.meal_groups : null;
+    if (Array.isArray(groups)) {
+      const counts = {};
+      groups.forEach((g) => {
+        counts[g.meal_type] = g.count || 0;
+      });
+      const h = new Date().getHours();
+      if (h < 10 && !counts["朝食"]) return "朝食";
+      if (h < 15 && !counts["昼食"]) return "昼食";
+      if (h >= 14 && h < 17 && counts["昼食"] > 0 && !counts["間食"]) return "間食";
+      if (!counts["夕食"]) return "夕食";
+      if (!counts["昼食"]) return "昼食";
+      if (!counts["朝食"]) return "朝食";
+      return "間食";
+    }
+    return defaultMealTypeForDate(new Date());
+  }
+
+  function openSuggestModal() {
+    document.getElementById("suggestMealType").value = detectDefaultSuggestMealType();
+    document.getElementById("suggestError").classList.add("hidden");
+    const target = Math.max(state.settings.target_calories || 1800, state.settings.bmr || 1500);
+    if (state.lastSummary && state.lastSummary.period === "day") {
+      const rem = Math.max(0, target - (state.lastSummary.total_calories || 0));
+      document.getElementById("suggestContextHint").textContent =
+        `${state.lastSummary.date} 残り約 ${rem} kcal ＋ 直近3日間の履歴`;
+    } else {
+      document.getElementById("suggestContextHint").textContent = "今日の進捗 ＋ 直近3日間の履歴";
+    }
+    document.getElementById("suggestModal").classList.remove("hidden");
+  }
+
+  function closeSuggestModal() {
+    document.getElementById("suggestModal").classList.add("hidden");
+  }
+
+  function handleSuggestPhotoFile(file) {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const maxSide = 512;
+        let w = img.width;
+        let h = img.height;
+        if (w > maxSide || h > maxSide) {
+          if (w > h) {
+            h = Math.round((h * maxSide) / w);
+            w = maxSide;
+          } else {
+            w = Math.round((w * maxSide) / h);
+            h = maxSide;
+          }
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        canvas.getContext("2d").drawImage(img, 0, 0, w, h);
+        state.suggestImageDataUrl = canvas.toDataURL("image/jpeg", 0.72);
+        document.getElementById("suggestPhotoPreview").src = state.suggestImageDataUrl;
+        document.getElementById("suggestPhotoPreviewWrap").classList.remove("hidden");
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  }
+
+  function clearSuggestPhoto() {
+    state.suggestImageDataUrl = "";
+    document.getElementById("suggestCameraInput").value = "";
+    document.getElementById("suggestPhotoInput").value = "";
+    document.getElementById("suggestPhotoPreview").src = "";
+    document.getElementById("suggestPhotoPreviewWrap").classList.add("hidden");
+  }
+
+  async function shareTextViaOsOrClipboard(title, text) {
+    if (navigator.share) {
+      try {
+        await navigator.share({ title, text });
+        return;
+      } catch (err) {
+        if (err && err.name === "AbortError") {
+          return;
+        }
+      }
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast("クリップボードにコピーしました（メモ等に貼り付けできます）");
+        return;
+      } catch (err) {
+        // fallback below
+      }
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    document.body.removeChild(ta);
+    showToast("クリップボードにコピーしました（メモ等に貼り付けできます）");
+  }
+
+  function formatSingleSuggestionText(res, s) {
+    return (
+      `【CalSnap ${res.meal_type}の献立提案】\n` +
+      `${s.name}\n` +
+      `目安: ${s.calories} kcal (P:${s.protein}g / F:${s.fat}g / C:${s.carbs}g)\n` +
+      `理由: ${s.reason}`
+    );
+  }
+
+  function shareAllSuggestions() {
+    const res = state.lastSuggestResult;
+    if (!res || !Array.isArray(res.suggestions) || !res.suggestions.length) return;
+    const lines = [
+      `【CalSnap ${res.date} ${res.meal_type}の献立提案（目安: 約${res.target_meal_calories} kcal）】`,
+      res.summary || "",
+      "",
+    ];
+    res.suggestions.forEach((s, idx) => {
+      lines.push(`${idx + 1}. ${s.name} (${s.calories} kcal / P:${s.protein}g F:${s.fat}g C:${s.carbs}g)`);
+      lines.push(`   ${s.reason}`);
+    });
+    shareTextViaOsOrClipboard(`CalSnap ${res.meal_type}の献立提案`, lines.join("\n"));
+  }
+
+  async function submitSuggestMeals(e) {
+    e.preventDefault();
+    const btn = document.getElementById("runSuggestBtn");
+    const errEl = document.getElementById("suggestError");
+    const resBox = document.getElementById("suggestResultBox");
+    errEl.classList.add("hidden");
+    btn.disabled = true;
+    btn.textContent = "⏳ AIが献立を考案中...";
+
+    try {
+      const res = await api("/api/suggest-meals", {
+        method: "POST",
+        body: JSON.stringify({
+          date: toLocalDateStr(new Date()),
+          meal_type: document.getElementById("suggestMealType").value,
+          query: document.getElementById("suggestQuery").value.trim(),
+          image_data_url: state.suggestImageDataUrl,
+        }),
+      });
+      state.lastSuggestResult = res;
+
+      document.getElementById("suggestSummaryMeta").textContent =
+        `${res.meal_type}の目安: 約 ${res.target_meal_calories} kcal（1日の残り ${res.remaining_calories} kcal）`;
+      document.getElementById("suggestSummaryText").textContent = res.summary || "";
+      document.getElementById("suggestModelBadge").textContent = `使用モデル: Vertex AI (${res.model})`;
+
+      const list = document.getElementById("suggestList");
+      list.innerHTML = "";
+      (res.suggestions || []).forEach((s, idx) => {
+        const card = document.createElement("div");
+        card.className = "suggest-card";
+
+        const head = document.createElement("div");
+        head.className = "suggest-card-head";
+        const title = document.createElement("div");
+        title.className = "suggest-card-title";
+        title.textContent = `${idx + 1}. ${s.name}`;
+        const kcal = document.createElement("span");
+        kcal.className = "suggest-card-kcal";
+        kcal.textContent = `${s.calories} kcal`;
+        head.appendChild(title);
+        head.appendChild(kcal);
+
+        const pfc = document.createElement("div");
+        pfc.className = "suggest-card-pfc";
+        pfc.textContent = `P: ${s.protein}g / F: ${s.fat}g / C: ${s.carbs}g`;
+
+        const reason = document.createElement("div");
+        reason.className = "suggest-card-reason";
+        reason.textContent = s.reason;
+
+        const actions = document.createElement("div");
+        actions.className = "suggest-card-actions";
+        const shareBtn = document.createElement("button");
+        shareBtn.type = "button";
+        shareBtn.className = "btn btn-sm btn-outline";
+        shareBtn.textContent = "📤 メモ・共有";
+        shareBtn.addEventListener("click", () => {
+          shareTextViaOsOrClipboard(s.name, formatSingleSuggestionText(res, s));
+        });
+        actions.appendChild(shareBtn);
+
+        card.appendChild(head);
+        card.appendChild(pfc);
+        card.appendChild(reason);
+        card.appendChild(actions);
+        list.appendChild(card);
+      });
+
+      resBox.classList.remove("hidden");
+    } catch (err) {
+      errEl.textContent = err.userMessage || "献立の提案に失敗しました。";
+      errEl.classList.remove("hidden");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "✨ 献立を3案提案する";
     }
   }
 })();
