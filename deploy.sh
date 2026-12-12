@@ -7,7 +7,8 @@ set -euo pipefail
 # 使い方:
 #   1) cp .env.gcp.example .env.gcp && vi .env.gcp
 #   2) 初回またはVertex AI権限追加時: ./deploy.sh --init
-#   3) 通常デプロイ: ./deploy.sh
+#   3) 通常デプロイ（ソースビルド＆環境変数反映）: ./deploy.sh
+#   4) 環境変数のみ更新（ビルドなし・高速）: ./deploy.sh --env-only
 # ==============================================================================
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -52,9 +53,21 @@ if [[ -z "$GCS_BUCKET" ]]; then
 fi
 
 INIT_MODE=false
-if [[ "${1:-}" == "--init" ]]; then
-  INIT_MODE=true
-fi
+ENV_ONLY_MODE=false
+case "${1:-}" in
+  "")
+    ;;
+  "--init")
+    INIT_MODE=true
+    ;;
+  "--env-only")
+    ENV_ONLY_MODE=true
+    ;;
+  *)
+    echo "エラー: 不明なオプション '${1}' です。(--init / --env-only)" >&2
+    exit 1
+    ;;
+esac
 
 echo "==> GCPプロジェクト: ${GCP_PROJECT_ID} (リージョン: ${GCP_REGION})"
 echo "==> Cloud Run サービス: ${SERVICE_NAME}"
@@ -142,16 +155,24 @@ with open(out_path, "w", encoding="utf-8") as f:
         f.write(f"{k}: {json.dumps(str(v), ensure_ascii=False)}\n")
 PYEOF
 
-echo "==> Cloud Run へビルド＆デプロイを実行します..."
-gcloud run deploy "$SERVICE_NAME" \
-  --source . \
-  --project "$GCP_PROJECT_ID" \
-  --region "$GCP_REGION" \
-  --allow-unauthenticated \
-  --min-instances 0 \
-  --max-instances 2 \
-  --memory 256Mi \
-  --env-vars-file "$ENV_FILE"
+if [[ "$ENV_ONLY_MODE" == true ]]; then
+  echo "==> 環境変数のみを更新します（ビルドなし）..."
+  gcloud run services update "$SERVICE_NAME" \
+    --project "$GCP_PROJECT_ID" \
+    --region "$GCP_REGION" \
+    --env-vars-file "$ENV_FILE"
+else
+  echo "==> Cloud Run へビルド＆デプロイを実行します..."
+  gcloud run deploy "$SERVICE_NAME" \
+    --source . \
+    --project "$GCP_PROJECT_ID" \
+    --region "$GCP_REGION" \
+    --allow-unauthenticated \
+    --min-instances 0 \
+    --max-instances 2 \
+    --memory 256Mi \
+    --env-vars-file "$ENV_FILE"
+fi
 
 echo "==> デプロイ完了！"
 gcloud run services describe "$SERVICE_NAME" \
