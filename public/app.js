@@ -910,12 +910,16 @@
     const fPct = mealCount > 0 ? pj.ratios.f : 0;
     const cPct = mealCount > 0 ? pj.ratios.c : 0;
 
+    const pCal = Math.round(p * 4);
+    const fCal = Math.round(f * 9);
+    const cCal = Math.round(c * 4);
+
     const pValEl = document.getElementById("pVal");
     const fValEl = document.getElementById("fVal");
     const cValEl = document.getElementById("cVal");
-    pValEl.textContent = `${p.toFixed(1)} g (${Math.round(pPct)}%)`;
-    fValEl.textContent = `${f.toFixed(1)} g (${Math.round(fPct)}%)`;
-    cValEl.textContent = `${c.toFixed(1)} g (${Math.round(cPct)}%)`;
+    pValEl.textContent = `${p.toFixed(1)}g (${pCal}kcal / ${Math.round(pPct)}%)`;
+    fValEl.textContent = `${f.toFixed(1)}g (${fCal}kcal / ${Math.round(fPct)}%)`;
+    cValEl.textContent = `${c.toFixed(1)}g (${cCal}kcal / ${Math.round(cPct)}%)`;
 
     const isFullEval = pj.status !== "in_progress" && pj.status !== "no_data";
     const isMajor = (st) => isFullEval && (st === "too_low" || st === "too_high");
